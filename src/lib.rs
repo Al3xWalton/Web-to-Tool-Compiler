@@ -10,3 +10,4 @@ pub mod build;
 pub mod error;
 pub mod session;
 pub mod signin;
+pub mod update;

@@ -43,6 +43,15 @@ pub enum Error {
     /// The caller's input could not be used, e.g. a date that does not parse.
     #[error("{0}")]
     Input(String),
+    /// `update` could not check for or install a newer build. The caller
+    /// supplies the next step, since it depends on what went wrong.
+    #[error("{reason}")]
+    Update {
+        /// What went wrong, as one short sentence.
+        reason: String,
+        /// The one thing to do about it.
+        next: String,
+    },
     /// A local file could not be read or written.
     #[error("File error at {}: {source}", path.display())]
     Io {
@@ -69,6 +78,7 @@ impl Error {
             Self::Http(_) => "http",
             Self::Decode { .. } => "decode",
             Self::Input(_) => "input",
+            Self::Update { .. } => "update",
             Self::Io { .. } => "io",
         }
     }
@@ -100,6 +110,7 @@ impl Error {
             Self::Input(_) => {
                 format!("Check the arguments against `{tool} --help`, then try again.")
             }
+            Self::Update { next, .. } => next.clone(),
             Self::Io { .. } => {
                 "Check that the folder exists and can be written, then try again.".to_owned()
             }
@@ -165,6 +176,13 @@ mod tests {
                 "decode",
             ),
             (Error::Input("bad date".into()), "input"),
+            (
+                Error::Update {
+                    reason: "The source folder is gone".into(),
+                    next: "Reinstall from a clone.".into(),
+                },
+                "update",
+            ),
             (io_error(), "io"),
         ]
     }
@@ -176,7 +194,7 @@ mod tests {
             assert_eq!(err.class(), want);
             assert!(seen.insert(err.class()), "duplicate class {want}");
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
     }
 
     #[test]
@@ -222,6 +240,16 @@ mod tests {
             next: "Try again.".into(),
         };
         assert_eq!(dotted.to_string(), "Bad date. Try again.");
+    }
+
+    #[test]
+    fn update_error_shows_its_reason_and_its_own_next_step() {
+        let f = Error::Update {
+            reason: "Local changes".into(),
+            next: "Commit them.".into(),
+        }
+        .failure("mytool");
+        assert_eq!(f.to_string(), "Local changes. Commit them.");
     }
 
     #[test]
