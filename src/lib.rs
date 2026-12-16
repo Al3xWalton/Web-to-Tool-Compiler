@@ -7,3 +7,4 @@
 //! The crate is empty for now; its modules arrive in Phase 1.
 
 pub mod build;
+pub mod error;
