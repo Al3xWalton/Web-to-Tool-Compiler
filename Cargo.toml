@@ -19,4 +19,15 @@ unwrap_used = "deny"
 unused_dependencies = "allow"
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2"
+
+# keyring falls back to a mock in-memory store on any platform without a
+# feature, so each real store is enabled only on its own platform, and
+# src/session.rs refuses (NoKeyStore) everywhere else.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
