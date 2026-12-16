@@ -8,6 +8,7 @@
 
 pub mod build;
 pub mod error;
+pub mod install;
 pub mod session;
 pub mod signin;
 pub mod update;
