@@ -5,3 +5,5 @@
 //! writes only what is specific to its app.
 //!
 //! The crate is empty for now; its modules arrive in Phase 1.
+
+pub mod build;
