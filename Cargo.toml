@@ -12,3 +12,11 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 unwrap_used = "deny"
+
+# Dependencies are committed before the code that uses them (Git.md),
+# so cargo's unused-dependency lint is off, as in ptc.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+thiserror = "2"
