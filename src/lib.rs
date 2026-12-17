@@ -13,6 +13,8 @@ pub mod build;
 pub mod cli;
 pub mod error;
 #[cfg(feature = "runtime")]
+pub mod index;
+#[cfg(feature = "runtime")]
 pub mod install;
 #[cfg(feature = "runtime")]
 pub mod mcp;
