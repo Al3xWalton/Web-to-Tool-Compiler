@@ -6,7 +6,7 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 
 - **Record fixtures from the investigation,** one per read, in `crates/<name>-api/tests/fixtures/`. Copy the shape of the real answer, then replace every real name, id, email, number and token with invented values. Never commit live account data. Keep the unscrubbed original in `evidence/`, outside git.
 - **Serve them from a local fake app.** The template's `client.rs` has an `app(status, body)` helper that answers one request on `127.0.0.1`. Pass it `include_str!("../tests/fixtures/<file>.json")`.
-- **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 and 403 give `session_expired`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
+- **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 gives `session_expired` and 403 gives `refused`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
 - **Test the untrusted text.** Add a fixture whose text reads like an instruction, as note 2 does in `../tests/support/fake_app.rs`, and check the result is marked `untrusted_text: true`.
 - **Test the sign-in spec** as `login.rs` does: the start URL, the checks and the capture. The real Chrome window is not tested here.
 
