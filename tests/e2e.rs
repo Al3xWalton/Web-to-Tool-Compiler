@@ -508,23 +508,17 @@ fn cli_version_is_the_crate_version() -> TestResult {
 // ------------------------------------------------------- the sign-in spec, the app
 
 #[test]
-fn sign_in_spec_names_the_page_cookie_and_capture() -> TestResult {
+fn sign_in_spec_names_the_page_and_capture() -> TestResult {
     let spec = login::sign_in("http://127.0.0.1:8765/")?;
     assert_eq!(spec.tool, "demo");
     assert_eq!(spec.start_url, "http://127.0.0.1:8765/login");
     assert_eq!(
         spec.signed_in.checks(),
-        [
-            Check::PageReached {
-                host: "127.0.0.1".into(),
-                sign_in_paths: vec!["/login".into()],
-                selector: "#notes".into(),
-            },
-            Check::CookiesPresent {
-                url: "http://127.0.0.1:8765".into(),
-                names: vec!["demo_sid".into()],
-            },
-        ]
+        [Check::PageReached {
+            host: "127.0.0.1".into(),
+            sign_in_paths: vec!["/login".into()],
+            selector: "#notes".into(),
+        },]
     );
     assert_eq!(spec.capture.cookie_urls, ["http://127.0.0.1:8765"]);
     assert!(spec.capture.storage.is_empty());

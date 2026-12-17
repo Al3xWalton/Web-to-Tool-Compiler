@@ -3,7 +3,7 @@
 use w2t_kit::error::{Error, Result};
 use w2t_kit::signin::{Capture, SignIn, SignedIn};
 
-use super::api::{COOKIE_NAME, TOOL};
+use super::api::TOOL;
 
 /// The host of `base` without a port, e.g. `127.0.0.1`.
 fn host_of(base: &str) -> Result<&str> {
@@ -21,8 +21,7 @@ fn host_of(base: &str) -> Result<&str> {
 }
 
 /// The sign-in for the app at `base`: open `/login`; the user is in once
-/// `/notes` shows `#notes` and the cookie `demo_sid` exists; keep the cookies
-/// Chrome would send to the app.
+/// `/notes` shows `#notes`; keep the cookies Chrome would send to the app.
 ///
 /// # Errors
 /// [`Error::Input`] if `base` has no host.
@@ -32,9 +31,7 @@ pub fn sign_in(base: &str) -> Result<SignIn> {
     Ok(SignIn::new(
         TOOL,
         format!("{base}/login"),
-        SignedIn::new()
-            .page_past_sign_in(host, &["/login"], "#notes")
-            .cookies_present(base, &[COOKIE_NAME]),
+        SignedIn::new().page_past_sign_in(host, &["/login"], "#notes"),
         Capture {
             cookie_urls: vec![base.to_owned()],
             storage: vec![],
