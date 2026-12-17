@@ -6,6 +6,13 @@
 //! service named after the tool. There is no plain-file fallback: on a
 //! platform with no real key store, saving fails with [`Error::NoKeyStore`].
 //!
+//! **For tests only; release builds never read it.** A debug build (one with
+//! `debug_assertions`) whose environment sets `W2T_TEST_STORE_DIR` keeps the
+//! session in plain files in that folder instead (`TestFileStore`), so an
+//! end-to-end test can run a built tool without touching the real Keychain.
+//! The code is compiled out of release builds, and the variable does nothing
+//! when it is unset.
+//!
 //! Nothing here logs or prints a stored value, and [`Cookie`] prints
 //! `<redacted>` for its value in `Debug`.
 //!
@@ -137,6 +144,94 @@ impl KeyStore for SystemStore {
     }
 }
 
+/// Names the folder of the debug-only test store. See the module doc.
+#[cfg(all(debug_assertions, unix))]
+const TEST_STORE_ENV: &str = "W2T_TEST_STORE_DIR";
+
+/// FOR TESTS ONLY, and compiled out of release builds: one plain file per
+/// (service, account) in `dir`, so an end-to-end test never touches the real
+/// Keychain. The file is `<service>__<account>` with any character outside
+/// `A-Za-z0-9._-` as `_`, created owner-only (0600). The folder must already
+/// exist and be owner-only (no group or other access), or every call refuses.
+#[cfg(all(debug_assertions, unix))]
+struct TestFileStore {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(all(debug_assertions, unix))]
+impl TestFileStore {
+    /// The item's file, once the folder is known to be safe.
+    fn path(&self, service: &str, account: &str) -> Result<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&self.dir).map_err(|source| Error::Io {
+            path: self.dir.clone(),
+            source,
+        })?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(Error::Keychain(format!(
+                "The test store folder {} must be a folder only its owner can open (mode 0700)",
+                self.dir.display()
+            )));
+        }
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        Ok(self
+            .dir
+            .join(format!("{}__{}", clean(service), clean(account))))
+    }
+}
+
+#[cfg(all(debug_assertions, unix))]
+impl KeyStore for TestFileStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+        let path = self.path(service, account)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::Io { path, source }),
+        }
+    }
+
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = self.path(service, account)?;
+        let io = |source| Error::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io)?;
+        // `mode` applies only when the file is created; fix an older file.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(io)?;
+        file.write_all(value.as_bytes()).map_err(io)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<()> {
+        let path = self.path(service, account)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::Io { path, source }),
+        }
+    }
+}
+
 /// The account to use: `override_account` when it is set and not empty,
 /// otherwise `browser-session`. Takes the value so tests need not touch the
 /// process environment.
@@ -173,7 +268,12 @@ impl SessionStore {
     #[must_use]
     pub fn new(tool: &str) -> Self {
         let over = std::env::var(ACCOUNT_ENV).ok();
-        Self::with_backend(tool, account_from(over.as_deref()), Box::new(SystemStore))
+        let account = account_from(over.as_deref());
+        #[cfg(all(debug_assertions, unix))]
+        if let Some(dir) = std::env::var_os(TEST_STORE_ENV).filter(|d| !d.is_empty()) {
+            return Self::with_backend(tool, account, Box::new(TestFileStore { dir: dir.into() }));
+        }
+        Self::with_backend(tool, account, Box::new(SystemStore))
     }
 
     fn with_backend(tool: &str, account: String, backend: Box<dyn KeyStore + Send + Sync>) -> Self {
@@ -743,6 +843,119 @@ mod tests {
         )
         .map_err(|e| Error::Input(e.to_string()))?;
         assert!(!c.secure);
+        Ok(())
+    }
+    // ---- the debug-only test store
+
+    /// A fresh owner-only folder under the system temp folder.
+    #[cfg(unix)]
+    fn private_dir(label: &str, mode: u32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "w2t-teststore-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("create the test folder");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
+            .expect("set the folder mode");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn file_store(dir: &std::path::Path) -> SessionStore {
+        SessionStore::with_backend(
+            "mytool",
+            "acct".into(),
+            Box::new(TestFileStore { dir: dir.into() }),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_round_trips_and_deletes() -> Result<()> {
+        let dir = private_dir("round", 0o700);
+        let s = file_store(&dir);
+        assert!(!s.exists()?);
+        s.save(&demo())?;
+        assert_eq!(s.load::<Demo>()?, demo());
+        s.save(&Demo {
+            user: "v".into(),
+            cookies: vec![],
+        })?;
+        assert_eq!(s.load::<Demo>()?.user, "v", "a second save replaces");
+        s.delete()?;
+        assert!(matches!(s.load::<Demo>(), Err(Error::SessionExpired)));
+        s.delete()?;
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_files_are_owner_only() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir("mode", 0o700);
+        let s = file_store(&dir);
+        s.save(&demo())?;
+        let file = dir.join("mytool__acct");
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).expect("metadata").permissions().mode();
+        assert_eq!(mode(&file) & 0o777, 0o600);
+        // An older, looser file is tightened on the next save.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen the file");
+        s.save(&demo())?;
+        assert_eq!(mode(&file) & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_refuses_a_group_or_world_accessible_folder() {
+        for mode in [0o750, 0o705, 0o777] {
+            let dir = private_dir("open", mode);
+            let s = file_store(&dir);
+            for result in [
+                s.save(&demo()),
+                s.load::<Demo>().map(|_| ()),
+                s.delete(),
+                s.exists().map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Keychain(_))),
+                    "mode {mode:o} should be refused"
+                );
+            }
+            assert!(!dir.join("mytool__acct").exists(), "nothing was written");
+            std::fs::remove_dir_all(&dir).expect("clean up");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_keeps_items_apart_and_cleans_names() -> Result<()> {
+        let dir = private_dir("names", 0o700);
+        let a = SessionStore::with_backend(
+            "a/b",
+            "x".into(),
+            Box::new(TestFileStore { dir: dir.clone() }),
+        );
+        let b = SessionStore::with_backend(
+            "a/b",
+            "y".into(),
+            Box::new(TestFileStore { dir: dir.clone() }),
+        );
+        a.save(&demo())?;
+        assert!(
+            dir.join("a_b__x").exists(),
+            "path separators never escape the folder"
+        );
+        assert!(!b.exists()?);
+        std::fs::remove_dir_all(&dir).expect("clean up");
         Ok(())
     }
 }
