@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "The parts every tool w2t builds shares: sign-in, the session, MCP conventions and the family commands."
+description = "w2t, the Web-to-Tool Compiler: a method for a coding agent to build a CLI and MCP server for one website, with the kit and indexer it uses."
+repository = "https://github.com/Al3xWalton/Web-to-Tool-Compiler"
+readme = "README.md"
+rust-version = "1.100.1"
+keywords = ["mcp", "cli", "agent", "scraping", "chrome"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
 
 [lints.rust]
 missing_docs = "warn"
@@ -13,8 +18,8 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 
-# Dependencies are committed before the code that uses them (Git.md),
-# so cargo's unused-dependency lint is off, as in ptc.
+# Dependencies are committed before the code that uses them, so cargo's
+# unused-dependency lint is off.
 [lints.cargo]
 unused_dependencies = "allow"
 
@@ -45,10 +50,10 @@ serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 
 # The command-line pieces every tool shares (src/cli.rs). Default features plus
-# derive, exactly as in the founder's CLIs.
+# derive, as in the tools this kit was taken from.
 clap = { version = "4.6.10", features = ["derive"], optional = true }
 
-# Sign-in drives Chrome. Features as in the founder's CLIs; tokio only gets
+# Sign-in drives Chrome. Features as in the tools this kit was taken from; tokio only gets
 # what signin.rs uses (spawn, sleep, timeout).
 chromiumoxide = { version = "0.9", default-features = false, optional = true }
 futures = { version = "0.3", optional = true }
@@ -59,7 +64,7 @@ tokio = { version = "1", features = ["rt", "time", "signal"], optional = true }
 base64 = { version = "0.22", optional = true }
 
 # The MCP helpers (src/mcp.rs). rmcp: only what a stdio server needs, as in the
-# founder's CLIs. schemars is the version rmcp 3.15 uses, so output schemas
+# tools this kit was taken from. schemars is the version rmcp 3.15 uses, so output schemas
 # and `Json<T>` agree.
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "macros"], optional = true }
 schemars = { version = "1.2", optional = true }
