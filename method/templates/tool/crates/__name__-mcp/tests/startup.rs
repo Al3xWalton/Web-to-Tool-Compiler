@@ -62,6 +62,8 @@ fn with_no_session_the_server_exits_before_the_handshake() -> TestResult {
 #[tokio::test]
 async fn the_server_serves_exactly_the_listed_read_only_tools() -> TestResult {
     let dir = TempDir::new("seeded")?;
+    // FILL: if the app has no who-am-I read, seed `None` here and assert at the
+    // end that the instructions are the guide with no "Signed in as" line.
     let session = Session::new(
         Some("Test User".into()),
         vec![Cookie {

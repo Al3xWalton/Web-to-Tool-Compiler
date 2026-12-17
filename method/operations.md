@@ -30,7 +30,7 @@ Keep one short table per tool in `evidence/operations.md` in the tool's folder, 
 
 - `Request` is the method, the path template and the fixed parameters.
 - `Evidence id` is the `normalized_result.parent_evidence_id` of the REA result the row rests on.
-- A read seen only while a page loaded ([investigate.md](investigate.md), step 4) has method, URL and status but no body shape. Write "shape from the real run" under `Answer fields`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
+- A read seen only while a page loaded ([investigate.md](investigate.md), step 4) has method, URL and status but no body shape. Write "shape from the real run" under `Answer fields`, for example `GET /api/me/courses, 200, shape from the real run`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
 - A read you could not observe gets a row too, with "not observed" in every input column, so it stays off the list ([step 1](#1-list-the-candidate-reads)).
 - One more row for a who-am-I read, or "none" if the app has no read that returns the signed-in account's name or id.
 - Export REA's evidence bundle into `evidence/` before closing the target. It can hold response bodies, so it never goes in git and is never shared without the user's yes.

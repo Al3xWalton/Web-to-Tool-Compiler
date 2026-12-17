@@ -12,7 +12,7 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 ## 2. Write in this order
 
 1. **The client and the session** (`crates/<name>-api/src/lib.rs`, `client.rs`).
-   - Set `DEFAULT_URL`. The base URL can be overridden with `<NAME>_URL`.
+   - `DEFAULT_URL` is already the URL you gave `new-tool.sh`; change it only if that was wrong. The base URL can be overridden with `<NAME>_URL`.
    - `Session` holds the user's display name (`Option`, `None` if the app has no who-am-I read, see below), the cookies and `expires_at`. The expiry belongs in the session so `auth status` can show it. `Session::new` sets `expires_at` to the earliest cookie expiry; cookies with no expiry (browser-session cookies) leave it `None`, and `auth status` says the end is not known. That is the default: only if the app's sessions have a fixed length, set it to login time plus that length.
    - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none, delete the call in the CLI's `auth login`, save `Session::new(None, ..)` and print "Signed in."; remove `whoami` from `READ_TOOLS` and the server too.
    - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. No error, log line or test output holds a cookie value.
@@ -22,6 +22,7 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
    - **`storage`:** only local or session storage keys (`StorageKey::local` or `StorageKey::session`) the reads use.
    - The unit test in `login.rs` checks the spec. See `../examples/demo_shared/login.rs`.
 3. **The reads, each with fixture tests.** One `Client` method per read, calling `get`. See `notes` and `note` in `../examples/demo_shared/api.rs`. Test them as [test.md](test.md) says.
+   - A read whose row says "shape from the real run" ([operations.md](operations.md)) has no types yet. Build it returning the raw JSON (`serde_json::Value`), marked `// FILL: shape from the real run`, and give it its types at the real run ([test.md](test.md) step 4). Until then it is not finished, and the gate alone does not show that.
 4. **The CLI commands** (`crates/<name>-cli/src/main.rs`) and **the MCP tools** (`crates/<name>-mcp/src/main.rs`). One of each per read, with the names from [operations.md](operations.md). Update `guide.md`.
    - A tool with arguments needs an args struct that starts with `use rmcp::schemars;` and derives `schemars::JsonSchema`. The commented example is in the template's MCP `main.rs`; `NoteArgs` in `../examples/demo-mcp.rs` is a working one.
    - The tool's own command tests go in `crates/<name>-cli/tests/cli.rs`, against a fake app ([test.md](test.md)).
@@ -48,7 +49,7 @@ Run it after every change and before every commit, in the tool's folder:
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-`make test` checks the same without rewriting files. Fix every warning. The first successful build writes `Cargo.lock`; commit it, because `make install` builds with `--locked`.
+`make test` checks the same without rewriting files. Fix every warning. The first successful build writes `Cargo.lock`: commit it at once, alone, as `build(lock): Add Cargo.lock`, because `make install` builds with `--locked` and every later commit should build.
 
 ## 5. Commits
 

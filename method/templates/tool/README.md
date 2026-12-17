@@ -91,6 +91,13 @@ Add `--json` to any command for machine-readable output.
 - `mcp install --client claude|codex|cursor`, `update [--apply]`, `usage` (print the guide).
 - `--help`: see every option.
 
+## Limits
+
+- FILL: what the tool does not do or cover, one bullet each (see method/handover.md, "Limits").
+- It reads what __App__'s own pages use, which __App__ can change at any time;
+  then reads fail with `decode`.
+- It only reads: no writes, and nothing the investigation did not observe.
+
 ## Notes
 
 - FILL: how long the sign-in lasts, and what to do when it lapses.

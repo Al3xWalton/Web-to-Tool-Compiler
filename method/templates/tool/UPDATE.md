@@ -50,6 +50,9 @@ https://github.com/FILL-github-user/__name__/blob/main/SETUP.md instead and stop
 
 ## 2. Check for a new version
 
+<!-- FILL: no remote yet (method/handover.md, "No repository yet"): replace steps 1-3
+with "copy the new folder over the old one", and say so under Limits in README.md. -->
+
 ```bash
 git fetch origin main && git log --oneline HEAD..origin/main
 ```

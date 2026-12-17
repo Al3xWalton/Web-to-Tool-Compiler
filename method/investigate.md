@@ -43,7 +43,7 @@ Look at the page and its scripts before any clicking. Take exact arguments from 
 - **API origins and route candidates:** `analyze_web_bundle` with the same `cdp_endpoint` and `target_id`, `detail: "summary"` and `include_script_sources: true`. Its views are `{kind: "web-bundle", collection: "endpoints", limit: 32}` and `{kind: "javascript-routes", collection: "routes", fields: ["path", "confidence"], limit: 20}`. Endpoint and route candidates are inferences, not observed requests, and never prove a route is reachable.
 - Leave `fetch_source_maps` false unless the user agrees: it fetches from the app.
 - If the app's bundle only loads after sign-in, ask the user before the static look there. Tell them the script text may hold their session's tokens. Treat anything token-shaped in the output as not to be copied anywhere: not into files, fixtures, chat or the operations table.
-- After sign-in, keep `include_script_sources` and `analyze_web_bundle` off unless the user agrees after being told that.
+- After sign-in, keep `include_script_sources` and `analyze_web_bundle` (it reads script text too) off unless the user agrees after being told that.
 
 Tried: `collection: "accessibility"` gives roles and names; `dom` gives tag and attribute names, not values. Untried: the two `analyze_web_bundle` views on a real app, `include_script_sources` on a real SPA, and `recover_javascript_sources` (it needs Wakaru on Linux x64).
 
@@ -80,7 +80,8 @@ The kit decides the user is signed in when the page is on the app's host, off th
 
 1. Ask the user what only a signed-in page shows (a heading, a menu, an account link).
 2. Find it in the accessibility view: `inspect_web_page` with `detail: "summary"` and `include_accessibility_text: true`, then `inspect_analysis_view` with `view: {kind: "web-page", collection: "accessibility"}`. It gives roles and names, such as `heading "Notes"` at level 1.
-3. Build the plainest selector the `dom` view supports: a tag (`h1`, `nav`), an attribute (`[aria-label="…"]`), or an id. The `dom` view gives tag and attribute names, not values, and id values appear only in script sources (`collection: "scripts"`, then `collection: "script-source"` with `script_key`). Read those signed out; signed in only with the user's yes, as [step 2](#2-attach-then-look-statically-before-sign-in) says.
+3. Build the plainest selector the `dom` view supports: a tag (`h1`, `nav`), an attribute (`[aria-label="…"]`), or an id. The `dom` view gives tag and attribute names, not values. Id values may appear in script sources (`collection: "scripts"`, then `"script-source"` with `script_key`): external scripts reliably, inline ones may be left out as `unattributed_origin`. When they are, fall back to a tag or attribute selector. These two views take `inspect_web_page`'s `parent_evidence_id`, not `analyze_web_bundle`'s. Read them signed out; signed in only with the user's yes, as [step 2](#2-attach-then-look-statically-before-sign-in) says.
+4. Check it: the sign-in paths exclusion is what keeps a tag like `h1`, which the sign-in page may also have, from passing too early; and the selector must not depend on the user's data (not `[data-note-id]` when the user may have no notes).
 
 Write the selector and its sign-in paths in `evidence/operations.md`. The user's first real `auth login` ([test.md](test.md)) proves it: if it never matches, the login times out, and you revisit it.
 

@@ -87,5 +87,6 @@ Next:
   2. List what to fill in:   grep -rn FILL .
   3. Replace the example read (whoami) with the app's real reads, then check:
        cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
-  4. Commit Cargo.lock with the first build: make install needs it (--locked).
+  4. After the first good build, commit Cargo.lock alone as build(lock): ...
+     (make install needs it: --locked).
 NEXT

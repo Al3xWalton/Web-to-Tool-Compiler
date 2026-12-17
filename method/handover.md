@@ -15,7 +15,7 @@ Do this after [test.md](test.md). The template already holds README.md, SETUP.md
 The founder's tools stay local until they say otherwise, so there may be no GitHub URL. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
 - **README.md:** the two "with an agent" blocks say "by following `SETUP.md` in `<absolute path of the tool's folder>`" and "`UPDATE.md` in" the same folder. The first install step is `cd <that path>`, not `git clone`.
 - **SETUP.md:** step 3 says "The code is in `<that path>`; use it", and the last line points at `UPDATE.md` there. The later `~/<name>` paths become that path.
-- **UPDATE.md:** `update` compares with `origin/main`, so without a remote it cannot report a newer build. Say so in Notes and Limits, and in step 1 replace the `origin` URL check with "the folder you were given, on branch `main`". Drop the GitHub SETUP link.
+- **UPDATE.md:** with no remote, `git fetch origin main` fails and `update` cannot report a newer build. Replace steps 1 to 3 with "the folder you were given, on branch `main`; the user copies the new folder over it", keep step 4 (`make install`), and drop the GitHub SETUP link. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."
 - Add the remote later and these lines change to the GitHub form.
 
 Either way, `grep -rn FILL .` prints nothing.
@@ -26,7 +26,7 @@ Sections in this order (the template has them):
 
 1. **`# <name>` and one paragraph,** wrapped at about 78 columns. It says the tool is a command-line tool and MCP server for the app, names `<name>` and lists concretely what it reads, says `<name>-mcp` gives the same tools to an agent with two example questions in backticks, and ends with what it never does ("it only reads: nothing is ever sent, booked or changed").
 2. **Set it up with an agent / Update it with an agent.** A one-sentence block pointing at SETUP.md, then one pointing at UPDATE.md, then a line on `<name> update` and `update --apply`.
-3. **`## Use at your own risk`.** Four bullets: you need permission from the app's owner to read it this way with your own sign-in; you follow the app's terms; what it reads is for your own use only; you use it entirely at your own risk. Fill in who the owner is.
+3. **`## Use at your own risk`.** Four bullets: you need permission from the app's owner to read it this way with your own sign-in; you follow the app's terms; what it reads is for your own use only; you use it entirely at your own risk. Fill in who the owner is; if you cannot tell, write "the owner of <App>".
 4. **`## Requirements`.** macOS or Linux, `rust`, Google Chrome (for sign-in), an account with the app. Add what the tool really needs, nothing else.
 5. **`## To install`.** Steps, each a caption in sentence case with no full stop, then one `bash` block: clone, `make setup-signing && make install`, `<name> auth login`, one or two first real commands with a sample of their output, `<name> mcp install --client claude`. Sample output is invented or scrubbed, never live account data.
 6. **`## Commands`.** One line on `--json`, then one bullet per command: `` `cmd <args>`: what it does. `` Keep the last three bullets: `auth login | status | logout`, `mcp install --client claude|codex|cursor` with `update [--apply]`, and `--help`.
@@ -35,7 +35,7 @@ Sections in this order (the template has them):
 
 ## Limits
 
-Honest and specific. Include:
+The template's `## Limits` has the first bullets and a FILL for the rest. Honest and specific. Include:
 - the tool reads what the app's own pages use, which the app can change at any time, and then reads fail with `decode`;
 - how long a sign-in lasts, and that the user signs in again after it lapses;
 - what the tool does not do: any write, anything the investigation did not observe;

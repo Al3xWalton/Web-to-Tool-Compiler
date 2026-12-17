@@ -13,7 +13,13 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 ## 2. Server tests
 
 - The template's `crates/<name>-mcp/tests/startup.rs` checks two things. With no session the server exits before the handshake: empty stdout, `<name> auth login` on stderr. With a seeded session it serves exactly `READ_TOOLS`, each with `read_only_annotations()` and an output schema, and the guide as instructions. Keep both passing.
-- Add a test that calls each tool through a real MCP client, against a fake app, as `../tests/e2e.rs` does for `demo`. Cover one good call, one bad input and one lapsed session per tool. The fake app is the tool's own: write a small std-only one on 127.0.0.1 (a thread that accepts, one short thread per connection, every answer closes the connection) that serves the routes you observed with made-up bodies of the observed shapes, plus a 401 and a 404. Model it on w2t's `../tests/support/fake_app.rs`, but do not copy its routes. Put it in `crates/<name>-cli/tests/support/fake_app.rs` (a subfolder, so cargo does not build it as a test of its own). Pull it in with `#[path = "support/fake_app.rs"] mod fake_app;` from `crates/<name>-cli/tests/cli.rs`, and with `#[path = "../../<name>-cli/tests/support/fake_app.rs"]` from the server's tests.
+- Add a test that calls each tool through a real MCP client, against a fake app, as `../tests/e2e.rs` does for `demo`. Cover one good call, one bad input and one lapsed session per tool. The fake app is the tool's own, small and std only:
+  - a `TcpListener` on `127.0.0.1:0` (the OS picks the port), one thread per connection, every answer closing the connection;
+  - the observed routes, with made-up bodies of the observed shapes;
+  - a 401 (or the app's observed sign-in redirect) when the request lacks the test cookie, and a 404 for an unknown id;
+  - no network beyond loopback.
+
+  Model it on w2t's `../tests/support/fake_app.rs`, but do not copy its routes. Put it in `crates/<name>-cli/tests/support/fake_app.rs` (a subfolder, so cargo does not build it as a test of its own). Pull it in with `#[path = "support/fake_app.rs"] mod fake_app;` from `crates/<name>-cli/tests/cli.rs`, and with `#[path = "../../<name>-cli/tests/support/fake_app.rs"]` from the server's tests.
 - Add the same for the CLI in `crates/<name>-cli/tests/cli.rs`: run each command with `--json` against the fake app, and check the output, as the `cli_*` tests in `../tests/e2e.rs` do.
 
 ## 3. The test store
@@ -30,7 +36,7 @@ This uses the user's real account and Keychain. Ask first, and say what you will
 1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks. Check `<name> --version` shows a commit.
 2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 5) before a second try. Otherwise report the error text and its `next`, once.
 3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
-4. **Run every read once** with `--json`, using inputs from a list call. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+4. **Run every read once** with `--json`, using inputs from a list call. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
 5. **Check each result:**
    - the fields match the app. Ask the user to compare one item with what the app shows them;
    - third-party text results carry `untrusted_text: true`;
