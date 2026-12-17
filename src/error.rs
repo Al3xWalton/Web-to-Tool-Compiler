@@ -29,6 +29,16 @@ pub enum Error {
     /// Driving the browser for sign-in failed.
     #[error("Browser sign-in failed: {0}")]
     Browser(String),
+    /// Chrome ran, but sign-in did not finish or could not be kept safely
+    /// (timeout, window closed, a missing key, an unsafe profile folder).
+    /// The caller supplies the next step, since it depends on what went wrong.
+    #[error("{reason}")]
+    SignIn {
+        /// What went wrong, as one short sentence. Never holds a captured value.
+        reason: String,
+        /// The one thing to do about it.
+        next: String,
+    },
     /// A request failed for a reason other than an expired session.
     #[error("Request failed: {0}")]
     Http(String),
@@ -75,6 +85,7 @@ impl Error {
             Self::NoKeyStore => "no_key_store",
             Self::Keychain(_) => "keychain",
             Self::Browser(_) => "browser",
+            Self::SignIn { .. } => "sign_in",
             Self::Http(_) => "http",
             Self::Decode { .. } => "decode",
             Self::Input(_) => "input",
@@ -102,6 +113,7 @@ impl Error {
             Self::Browser(_) => format!(
                 "Check that Google Chrome is installed, then run `{tool} auth login` again."
             ),
+            Self::SignIn { next, .. } => next.clone(),
             Self::Http(_) => "Check the network connection, then try again once.".to_owned(),
             Self::Decode { .. } => format!(
                 "The app may have changed. Tell the user instead of guessing; \
@@ -167,6 +179,13 @@ mod tests {
             (Error::NoKeyStore, "no_key_store"),
             (Error::Keychain("denied".into()), "keychain"),
             (Error::Browser("no chrome".into()), "browser"),
+            (
+                Error::SignIn {
+                    reason: "Timed out".into(),
+                    next: "Sign in again.".into(),
+                },
+                "sign_in",
+            ),
             (Error::Http("timeout".into()), "http"),
             (
                 Error::Decode {
@@ -194,7 +213,7 @@ mod tests {
             assert_eq!(err.class(), want);
             assert!(seen.insert(err.class()), "duplicate class {want}");
         }
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 10);
     }
 
     #[test]
@@ -250,6 +269,22 @@ mod tests {
         }
         .failure("mytool");
         assert_eq!(f.to_string(), "Local changes. Commit them.");
+    }
+
+    #[test]
+    fn sign_in_error_shows_its_reason_and_its_own_next_step() {
+        let f = Error::SignIn {
+            reason: "The Chrome window was closed".into(),
+            next: "Run `mytool auth login` again.".into(),
+        }
+        .failure("mytool");
+        assert_eq!(f.class, "sign_in");
+        assert_eq!(
+            f.to_string(),
+            "The Chrome window was closed. Run `mytool auth login` again."
+        );
+        // Unlike Browser, it does not tell the user to check the Chrome install.
+        assert!(!f.next.contains("installed"));
     }
 
     #[test]

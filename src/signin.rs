@@ -53,16 +53,23 @@
 //! # Limits
 //!
 //! Storage keys are read from the first tab (the one opened at the start
-//! URL), on the origin it is on when the checks pass. A sign-in that
-//! finishes in a pop-up or another tab is not seen.
+//! URL), and only while that tab is on the key's own origin: a key on
+//! another origin (say an identity provider's `token`) never satisfies a
+//! check and is never captured. A sign-in that finishes in a pop-up or
+//! another tab is not seen.
+//!
+//! Cookie capture is by URL, not by name: **every** cookie Chrome would send
+//! to a URL in [`Capture::cookie_urls`] is captured and then deleted,
+//! whether or not a [`SignedIn`] check names it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chromiumoxide::Page;
-use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::browser::{Browser, BrowserConfig, BrowserConfigBuilder};
 use chromiumoxide::cdp::browser_protocol::network::{DeleteCookiesParams, GetCookiesParams};
 use futures::StreamExt;
 
@@ -114,9 +121,13 @@ impl StorageArea {
     }
 }
 
-/// One web storage key.
+/// One web storage key on one origin. Storage belongs to an origin, so a key
+/// is only read or removed while the tab is on that origin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StorageKey {
+    /// The origin that owns the key: scheme and host, plus a port if it is
+    /// not the default, e.g. `https://app.example.com`.
+    pub origin: String,
     /// Which storage area.
     pub area: StorageArea,
     /// The key's name.
@@ -124,19 +135,21 @@ pub struct StorageKey {
 }
 
 impl StorageKey {
-    /// A `localStorage` key.
+    /// A `localStorage` key on `origin`.
     #[must_use]
-    pub fn local(key: impl Into<String>) -> Self {
+    pub fn local(origin: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
+            origin: origin.into(),
             area: StorageArea::Local,
             key: key.into(),
         }
     }
 
-    /// A `sessionStorage` key.
+    /// A `sessionStorage` key on `origin`.
     #[must_use]
-    pub fn session(key: impl Into<String>) -> Self {
+    pub fn session(origin: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
+            origin: origin.into(),
             area: StorageArea::Session,
             key: key.into(),
         }
@@ -146,12 +159,15 @@ impl StorageKey {
 /// One thing that must be true before the user counts as signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
-    /// The page is on `host` (http or https), its path does not start with
-    /// any of `sign_in_paths`, and an element matching `selector` exists.
+    /// The page is on `host` over https (http is accepted only for
+    /// `127.0.0.1` and `localhost`, for tests), its path does not start with
+    /// any of `sign_in_paths` (compared ignoring case), and an element
+    /// matching `selector` exists.
     PageReached {
         /// The app's host, e.g. `app.example.com` (no port, no scheme).
         host: String,
-        /// Path prefixes that are sign-in hand-offs, e.g. `/login`.
+        /// Path prefixes that are sign-in hand-offs, e.g. `/login`; `/Login`
+        /// counts too.
         sign_in_paths: Vec<String>,
         /// A CSS selector only a signed-in page has.
         selector: String,
@@ -163,7 +179,7 @@ pub enum Check {
         /// The cookie names.
         names: Vec<String>,
     },
-    /// The storage key exists on the page's origin.
+    /// The storage key is set, read only while the tab is on the key's origin.
     StorageKey(StorageKey),
 }
 
@@ -228,9 +244,12 @@ impl SignedIn {
 /// What to keep once the checks pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capture {
-    /// Every cookie Chrome would send to each of these URLs is captured.
+    /// **Every** cookie Chrome would send to each of these URLs is captured,
+    /// and afterwards deleted from the profile, whether or not a check names
+    /// it. Choose URLs that cover only the tool's own cookies.
     pub cookie_urls: Vec<String>,
-    /// These storage keys are captured. A key that is not set is an error.
+    /// These storage keys are captured (each read on its own origin). A key
+    /// that is not set there is an error.
     pub storage: Vec<StorageKey>,
 }
 
@@ -278,6 +297,21 @@ impl SignIn {
                 "The sign-in has no check for being signed in, so it would pass at once".into(),
             ));
         }
+        let keys = self
+            .capture
+            .storage
+            .iter()
+            .chain(self.signed_in.checks.iter().filter_map(|c| match c {
+                Check::StorageKey(k) => Some(k),
+                _ => None,
+            }));
+        for key in keys {
+            if origin_of(&key.origin).is_none() {
+                return Err(Error::Input(
+                    "A storage key's origin must look like https://app.example.com".into(),
+                ));
+            }
+        }
         if self.capture.cookie_urls.is_empty() && self.capture.storage.is_empty() {
             return Err(Error::Input(
                 "The sign-in captures nothing: name cookie URLs or storage keys".into(),
@@ -297,6 +331,9 @@ pub struct Options {
     /// Test-only: headless Chrome with chromiumoxide's default flags,
     /// including its mock keychain, so a test never touches the real one.
     headless_mock_keychain: bool,
+    /// Test-only: clean up after a failure from a fresh blank tab, as if the
+    /// first tab were gone.
+    blank_tab_cleanup: bool,
 }
 
 impl Default for Options {
@@ -305,6 +342,7 @@ impl Default for Options {
             timeout: DEFAULT_TIMEOUT,
             profile_dir: None,
             headless_mock_keychain: false,
+            blank_tab_cleanup: false,
         }
     }
 }
@@ -336,6 +374,13 @@ impl Options {
     #[cfg(test)]
     pub(crate) fn headless_mock_keychain(mut self) -> Self {
         self.headless_mock_keychain = true;
+        self
+    }
+
+    /// Test-only: after a failure, clear from a fresh blank tab.
+    #[cfg(test)]
+    pub(crate) fn blank_tab_cleanup(mut self) -> Self {
+        self.blank_tab_cleanup = true;
         self
     }
 }
@@ -403,7 +448,7 @@ fn profile_dir_from(
             None => home.ok_or_else(no_home)?.join(".local").join("share"),
         },
         Os::Other => {
-            return Err(Error::Browser(
+            return Err(Error::Input(
                 "There is no default Chrome profile folder on this platform; pass one with \
                  Options::profile_dir"
                     .into(),
@@ -414,7 +459,7 @@ fn profile_dir_from(
 }
 
 fn no_home() -> Error {
-    Error::Browser(
+    Error::Input(
         "The home folder is not set, so there is no default Chrome profile folder; pass one \
          with Options::profile_dir"
             .into(),
@@ -425,8 +470,9 @@ fn no_home() -> Error {
 /// `XDG_DATA_HOME`. It is only a path; [`run`] creates it.
 ///
 /// # Errors
-/// [`Error::Input`] for a tool name that is not a plain folder name;
-/// [`Error::Browser`] when the platform has no default or `HOME` is unset.
+/// [`Error::Input`] for a tool name that is not a plain folder name,
+/// and for a platform with no default or an unset `HOME` (pass a folder
+/// with [`Options::profile_dir`] instead).
 pub fn default_profile_dir(tool: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
@@ -436,7 +482,7 @@ pub fn default_profile_dir(tool: &str) -> Result<PathBuf> {
 /// Creates the profile folder owner-only (mode 0700) if it is missing, and
 /// refuses one that is a symlink, is not a folder, or that group or others
 /// can open.
-fn prepare_profile_dir(dir: &Path) -> Result<()> {
+fn prepare_profile_dir(dir: &Path, tool: &str) -> Result<()> {
     let io = |source| Error::Io {
         path: dir.to_path_buf(),
         source,
@@ -444,17 +490,23 @@ fn prepare_profile_dir(dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(Error::Browser(format!(
-                    "The Chrome profile path {} is not a plain folder; remove it or choose another",
-                    dir.display()
-                )));
+                return Err(Error::SignIn {
+                    reason: format!(
+                        "The Chrome profile path {} is a symlink or not a folder, so it is not safe to use",
+                        dir.display()
+                    ),
+                    next: format!(
+                        "Remove or rename {}, then run `{tool} auth login` again.",
+                        dir.display()
+                    ),
+                });
             }
-            check_owner_only(&meta, dir)
+            check_owner_only(&meta, dir, tool)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             create_private_dir(dir).map_err(io)?;
             let meta = std::fs::symlink_metadata(dir).map_err(io)?;
-            check_owner_only(&meta, dir)
+            check_owner_only(&meta, dir, tool)
         }
         Err(e) => Err(io(e)),
     }
@@ -475,22 +527,27 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn check_owner_only(meta: &std::fs::Metadata, dir: &Path) -> Result<()> {
+fn check_owner_only(meta: &std::fs::Metadata, dir: &Path, tool: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 == 0 {
         Ok(())
     } else {
-        Err(Error::Browser(format!(
-            "The Chrome profile folder {} can be opened by other users (mode {mode:o}); \
-             run `chmod 700` on it, or remove it",
-            dir.display()
-        )))
+        Err(Error::SignIn {
+            reason: format!(
+                "The Chrome profile folder {} can be opened by other users (mode {mode:o})",
+                dir.display()
+            ),
+            next: format!(
+                "Run `chmod 700 {}`, then run `{tool} auth login` again.",
+                dir.display()
+            ),
+        })
     }
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_meta: &std::fs::Metadata, _dir: &Path) -> Result<()> {
+fn check_owner_only(_meta: &std::fs::Metadata, _dir: &Path, _tool: &str) -> Result<()> {
     Ok(())
 }
 
@@ -510,9 +567,18 @@ struct Snapshot {
     storage: HashSet<StorageKey>,
 }
 
-/// Splits `http(s)://authority/path?query#fragment` into the lowercased
-/// scheme, the lowercased host, and the path. `None` for any other scheme.
-fn split_url(url: &str) -> Option<(String, String, &str)> {
+/// A parsed `http(s)` URL: lowercased scheme and host, the explicit port if
+/// any, and the path.
+struct ParsedUrl<'a> {
+    scheme: String,
+    host: String,
+    port: Option<&'a str>,
+    path: &'a str,
+}
+
+/// Splits `http(s)://authority/path?query#fragment`. `None` for any other
+/// scheme or an empty host.
+fn split_url(url: &str) -> Option<ParsedUrl<'_>> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -530,19 +596,54 @@ fn split_url(url: &str) -> Option<(String, String, &str)> {
     if host.is_empty() {
         return None;
     }
+    let port = hostport[host.len()..]
+        .strip_prefix(':')
+        .filter(|p| !p.is_empty());
     let path = if tail.starts_with('/') {
         tail.split(['?', '#']).next().unwrap_or("/")
     } else {
         "/"
     };
-    Some((scheme, host.to_ascii_lowercase(), path))
+    Some(ParsedUrl {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+    })
 }
 
-/// True if `url` is an http(s) page on `host` whose path is not a sign-in
-/// hand-off.
+/// The origin of an http(s) URL as `scheme://host[:port]`, lowercased, with
+/// a default port (80 for http, 443 for https) left out. `None` for any
+/// other URL.
+fn origin_of(url: &str) -> Option<String> {
+    let u = split_url(url)?;
+    let default = if u.scheme == "https" { "443" } else { "80" };
+    Some(match u.port.filter(|p| *p != default) {
+        Some(port) => format!("{}://{}:{port}", u.scheme, u.host),
+        None => format!("{}://{}", u.scheme, u.host),
+    })
+}
+
+/// True if `url` is on `origin`: same scheme, host and port.
+fn url_on_origin(url: &str, origin: &str) -> bool {
+    match (origin_of(url), origin_of(origin)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// True if `url` is a page on `host` that is not a sign-in hand-off. It must
+/// be https, except on `127.0.0.1` and `localhost`. Sign-in paths match as
+/// prefixes, ignoring case.
 fn url_past_sign_in(url: &str, host: &str, sign_in_paths: &[String]) -> bool {
-    split_url(url).is_some_and(|(_, h, path)| {
-        h == host.to_ascii_lowercase() && !sign_in_paths.iter().any(|p| path.starts_with(p))
+    split_url(url).is_some_and(|u| {
+        let secure = u.scheme == "https" || matches!(u.host.as_str(), "127.0.0.1" | "localhost");
+        let path = u.path.to_ascii_lowercase();
+        secure
+            && u.host == host.to_ascii_lowercase()
+            && !sign_in_paths
+                .iter()
+                .any(|p| path.starts_with(&p.to_ascii_lowercase()))
     })
 }
 
@@ -579,7 +680,12 @@ fn evaluate(checks: &[Check], snap: &Snapshot) -> std::result::Result<(), String
             }
             Check::StorageKey(key) => {
                 if !snap.storage.contains(key) {
-                    return Err(format!("the {} key {} is not set", key.area.js(), key.key));
+                    return Err(format!(
+                        "the {} key {} is not set on {}",
+                        key.area.js(),
+                        key.key,
+                        key.origin
+                    ));
                 }
             }
         }
@@ -650,47 +756,155 @@ impl fmt::Debug for Captured {
 
 // ------------------------------------------------------------------ the flow
 
+/// Why a run stopped before it captured anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stop {
+    /// The window was closed.
+    Closed,
+    /// The wait ran out; holds what was still missing.
+    TimedOut(String),
+    /// A key the tool wanted was not set on its origin.
+    KeyMissing(String),
+    /// Chrome could not be read or driven.
+    Unreadable(String),
+}
+
+/// "5 minutes", "1 minute" or "30 seconds".
+fn wait_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 {
+        let m = secs.div_ceil(60);
+        format!("{m} minute{}", if m == 1 { "" } else { "s" })
+    } else {
+        format!("{secs} second{}", if secs == 1 { "" } else { "s" })
+    }
+}
+
+/// The error for a stopped run. `cleanup` is `Some((cleared, profile))` once
+/// the kit has tried to clear the tool's cookies and keys from the profile:
+/// the reason then says whether that worked. No text here holds a value.
+fn stop_error(stop: &Stop, tool: &str, timeout: Duration, cleanup: Option<(bool, &Path)>) -> Error {
+    let (base, next) = match stop {
+        Stop::Closed => (
+            "The Chrome window was closed before sign-in finished".to_owned(),
+            format!(
+                "Run `{tool} auth login` again and keep the window open until it says you \
+                 are signed in."
+            ),
+        ),
+        Stop::TimedOut(missing) => (
+            format!(
+                "Sign-in did not finish within {}: {missing}",
+                wait_text(timeout)
+            ),
+            format!(
+                "Run `{tool} auth login` again and finish signing in within {}.",
+                wait_text(timeout)
+            ),
+        ),
+        Stop::KeyMissing(what) => (
+            format!("{what} after sign-in"),
+            format!(
+                "The app may have changed what it stores. Tell the user instead of \
+                 guessing; `{tool} update` may have a fix."
+            ),
+        ),
+        Stop::Unreadable(why) => (
+            format!("Chrome could not be read during sign-in: {why}"),
+            format!(
+                "Run `{tool} auth login` again. If it keeps failing, tell the user instead \
+                 of guessing."
+            ),
+        ),
+    };
+    let tail = match cleanup {
+        None => String::new(),
+        Some((true, _)) => {
+            " The cookies and storage keys the tool named were cleared from the Chrome profile."
+                .to_owned()
+        }
+        Some((false, dir)) => format!(
+            " They could not all be confirmed cleared from the Chrome profile at {}; treat \
+             that folder as sensitive.",
+            dir.display()
+        ),
+    };
+    let reason = if tail.is_empty() {
+        base
+    } else {
+        format!("{base}.{tail}")
+    };
+    Error::SignIn { reason, next }
+}
+
 /// Opens Chrome, waits for the user to sign in, captures what `spec` names,
 /// clears it from the profile and closes Chrome.
 ///
 /// `progress` is called with short status lines for the user; none holds a
 /// captured value.
 ///
+/// The whole wait, including every Chrome call in it, is bounded by one
+/// timeout. When a run fails after Chrome started, the kit still clears the
+/// cookies for [`Capture::cookie_urls`] and the named storage keys (through a
+/// fresh blank tab if the first tab is gone), and the error's reason says
+/// whether that worked.
+///
 /// # Errors
 /// [`Error::Input`] for a `spec` that could not work. [`Error::Browser`]
-/// when Chrome cannot be found or started, when the user closes the window
-/// before sign-in finishes, on a timeout, or when a named storage key is
-/// not set. [`Error::Io`] when the profile folder cannot be created.
+/// when Chrome cannot be found, started or opened. [`Error::SignIn`] on a
+/// timeout, when the user closes the window, when a named storage key is not
+/// set on its origin, and for an unsafe profile folder; its `next` is the
+/// step to take. [`Error::Io`] when the profile folder cannot be created.
 pub async fn run(spec: &SignIn, options: &Options, progress: impl Fn(&str)) -> Result<Captured> {
     spec.validate()?;
     let dir = match &options.profile_dir {
         Some(dir) => dir.clone(),
         None => default_profile_dir(&spec.tool)?,
     };
-    prepare_profile_dir(&dir)?;
+    prepare_profile_dir(&dir, &spec.tool)?;
     let config = launch_config(&dir, options)?;
     let (mut browser, mut handler) = Browser::launch(config)
         .await
         .map_err(|e| Error::Browser(format!("could not start Chrome: {e}")))?;
     let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
-    let page = browser
-        .new_page(spec.start_url.as_str())
-        .await
-        .map_err(|e| Error::Browser(format!("could not open the sign-in page: {e}")));
-    let result = match &page {
+    let result = match browser.new_page(spec.start_url.as_str()).await {
         Ok(page) => {
             progress("Sign in in the Chrome window that opened.");
-            let outcome = wait_and_capture(page, spec, options.timeout, &events, &progress).await;
-            // Whatever happened, leave nothing the tool captured in the
-            // profile. A failed or timed-out run clears what was set so far.
-            let cleared = forget(page, &spec.capture).await;
-            outcome.map(|mut captured| {
-                captured.profile_cleared = cleared;
-                captured
-            })
+            let missing = RefCell::new(String::from("no page was read"));
+            let waited = tokio::time::timeout(
+                options.timeout,
+                wait_and_capture(&page, spec, &events, &progress, &missing),
+            )
+            .await;
+            let outcome = waited.unwrap_or_else(|_| Err(Stop::TimedOut(missing.into_inner())));
+            match outcome {
+                Ok(mut captured) => {
+                    captured.profile_cleared = forget(&page, &spec.capture).await;
+                    Ok(captured)
+                }
+                Err(stop) => {
+                    // Whatever stopped the run, clear what the tool named.
+                    let first_tab_usable = !options.blank_tab_cleanup
+                        && !events.is_finished()
+                        && current_url(&page).await.is_some();
+                    let cleared = if first_tab_usable {
+                        forget(&page, &spec.capture).await
+                    } else {
+                        forget_in_blank_tab(&browser, &spec.capture).await
+                    };
+                    Err(stop_error(
+                        &stop,
+                        &spec.tool,
+                        options.timeout,
+                        Some((cleared, &dir)),
+                    ))
+                }
+            }
         }
-        Err(e) => Err(Error::Browser(e.to_string())),
+        Err(e) => Err(Error::Browser(format!(
+            "could not open the sign-in page: {e}"
+        ))),
     };
 
     let _ = browser.close().await;
@@ -712,9 +926,10 @@ pub async fn run(spec: &SignIn, options: &Options, progress: impl Fn(&str)) -> R
     result
 }
 
-/// The Chrome launch settings: visible and hardened for a real sign-in, or
-/// (test only) headless with chromiumoxide's defaults.
-fn launch_config(dir: &Path, options: &Options) -> Result<BrowserConfig> {
+/// The Chrome launch settings, before Chrome is looked for: visible and
+/// hardened for a real sign-in, or (test only) headless with chromiumoxide's
+/// defaults.
+fn launch_builder(dir: &Path, options: &Options) -> BrowserConfigBuilder {
     let mut builder = BrowserConfig::builder()
         .user_data_dir(dir)
         .window_size(1000, 800);
@@ -724,34 +939,38 @@ fn launch_config(dir: &Path, options: &Options) -> Result<BrowserConfig> {
             builder = builder.arg(flag);
         }
     }
-    builder.build().map_err(|e| {
+    builder
+}
+
+/// [`launch_builder`] with Chrome found.
+fn launch_config(dir: &Path, options: &Options) -> Result<BrowserConfig> {
+    launch_builder(dir, options).build().map_err(|e| {
         Error::Browser(format!(
             "could not find or configure Google Chrome ({e}); install Chrome and try again"
         ))
     })
 }
 
-/// Polls until the checks pass, then captures. Fails if the window closes
-/// or the time runs out.
+/// Polls until the checks pass, then captures. Stops if the window closes.
+/// The caller bounds the time; `missing` always holds the latest reason the
+/// checks did not pass, for the timeout message.
 async fn wait_and_capture(
     page: &Page,
     spec: &SignIn,
-    timeout: Duration,
     events: &tokio::task::JoinHandle<()>,
     progress: &impl Fn(&str),
-) -> Result<Captured> {
-    let start = Instant::now();
+    missing: &RefCell<String>,
+) -> std::result::Result<Captured, Stop> {
     let mut failures = 0;
-    let mut missing = String::from("no page was read");
     loop {
         if events.is_finished() {
-            return Err(closed());
+            return Err(Stop::Closed);
         }
         match take_snapshot(page, &spec.signed_in.checks).await {
             None => {
                 failures += 1;
                 if failures >= LOST_AFTER {
-                    return Err(closed());
+                    return Err(Stop::Closed);
                 }
             }
             Some(snap) => {
@@ -761,22 +980,17 @@ async fn wait_and_capture(
                         progress("Signed in; copying what the tool needs.");
                         return capture(page, &spec.capture).await;
                     }
-                    Err(why) => missing = why,
+                    Err(why) => *missing.borrow_mut() = why,
                 }
             }
-        }
-        if start.elapsed() > timeout {
-            return Err(Error::Browser(format!(
-                "timed out after {}s waiting for sign-in: {missing}",
-                timeout.as_secs()
-            )));
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-fn closed() -> Error {
-    Error::Browser("the Chrome window was closed before sign-in finished".into())
+/// The tab's current URL, if it can be read.
+async fn current_url(page: &Page) -> Option<String> {
+    page.url().await.ok().flatten()
 }
 
 /// Reads the page state the checks need. `None` when the page cannot be
@@ -808,7 +1022,7 @@ async fn take_snapshot(page: &Page, checks: &[Check]) -> Option<Snapshot> {
                 }
             }
             Check::StorageKey(key) => {
-                if storage_get(page, key).await.is_some() {
+                if storage_get(page, key, url.as_deref()).await.is_some() {
                     snap.storage.insert(key.clone());
                 }
             }
@@ -817,7 +1031,8 @@ async fn take_snapshot(page: &Page, checks: &[Check]) -> Option<Snapshot> {
     Some(snap)
 }
 
-/// The cookies Chrome would send to any of `urls`.
+/// The cookies Chrome would send to any of `urls`. This is a browser-wide
+/// read (`Network.getCookies` with `urls`), so any tab can ask.
 async fn cookies_for(
     page: &Page,
     urls: &[String],
@@ -831,9 +1046,12 @@ async fn cookies_for(
         .map_err(|e| e.to_string())
 }
 
-/// A storage value, or `None` if the key is not set or storage cannot be
-/// read on this page.
-async fn storage_get(page: &Page, key: &StorageKey) -> Option<String> {
+/// A storage value, or `None` if the key is not set, storage cannot be read,
+/// or the tab (at `url`) is not on the key's origin.
+async fn storage_get(page: &Page, key: &StorageKey, url: Option<&str>) -> Option<String> {
+    if !url.is_some_and(|u| url_on_origin(u, &key.origin)) {
+        return None;
+    }
     let name = serde_json::to_string(&key.key).ok()?;
     let js = format!(
         "(function(){{try{{return window.{}.getItem({name});}}catch(e){{return null;}}}})()",
@@ -842,8 +1060,12 @@ async fn storage_get(page: &Page, key: &StorageKey) -> Option<String> {
     page.evaluate(js).await.ok()?.into_value::<String>().ok()
 }
 
-/// Removes a storage key. True if the call ran.
-async fn storage_remove(page: &Page, key: &StorageKey) -> bool {
+/// Removes a storage key from the page, which must be on the key's origin.
+/// True if the call ran.
+async fn storage_remove(page: &Page, key: &StorageKey, url: Option<&str>) -> bool {
+    if !url.is_some_and(|u| url_on_origin(u, &key.origin)) {
+        return false;
+    }
     let Ok(name) = serde_json::to_string(&key.key) else {
         return false;
     };
@@ -858,12 +1080,12 @@ async fn storage_remove(page: &Page, key: &StorageKey) -> bool {
 }
 
 /// Copies out the cookies and storage values the tool named.
-async fn capture(page: &Page, what: &Capture) -> Result<Captured> {
+async fn capture(page: &Page, what: &Capture) -> std::result::Result<Captured, Stop> {
     let mut captured = Captured::default();
     if !what.cookie_urls.is_empty() {
         let cookies = cookies_for(page, &what.cookie_urls)
             .await
-            .map_err(|e| Error::Browser(format!("could not read the cookies: {e}")))?;
+            .map_err(|e| Stop::Unreadable(format!("the cookies could not be read ({e})")))?;
         let mut seen = HashSet::new();
         for c in cookies {
             if seen.insert((c.name.clone(), c.domain.clone(), c.path.clone())) {
@@ -878,14 +1100,18 @@ async fn capture(page: &Page, what: &Capture) -> Result<Captured> {
             }
         }
     }
+    let url = current_url(page).await;
     for key in &what.storage {
-        let value = storage_get(page, key).await.ok_or_else(|| {
-            Error::Browser(format!(
-                "the {} key {} was not set after sign-in",
-                key.area.js(),
-                key.key
-            ))
-        })?;
+        let value = storage_get(page, key, url.as_deref())
+            .await
+            .ok_or_else(|| {
+                Stop::KeyMissing(format!(
+                    "The {} key {} was not set on {}",
+                    key.area.js(),
+                    key.key,
+                    key.origin
+                ))
+            })?;
         captured.storage.push(StorageValue {
             key: key.clone(),
             value,
@@ -894,8 +1120,10 @@ async fn capture(page: &Page, what: &Capture) -> Result<Captured> {
     Ok(captured)
 }
 
-/// Deletes the named cookies and storage keys from the profile, then checks
-/// they are gone. True only if everything is confirmed gone.
+/// Deletes every cookie Chrome would send to the capture's URLs and the
+/// named storage keys, then checks they are gone. True only if everything is
+/// confirmed gone. A storage key counts as not cleared unless the tab is on
+/// the key's origin.
 async fn forget(page: &Page, what: &Capture) -> bool {
     let mut all_gone = true;
     if !what.cookie_urls.is_empty() {
@@ -914,15 +1142,33 @@ async fn forget(page: &Page, what: &Capture) -> bool {
             Err(_) => all_gone = false,
         }
     }
+    let url = current_url(page).await;
     for key in &what.storage {
-        // A key that was never set needs no removal, and a page where
-        // storage cannot be read has nothing of ours.
-        if storage_get(page, key).await.is_some() {
-            let removed = storage_remove(page, key).await;
-            all_gone &= removed && storage_get(page, key).await.is_none();
+        if !url
+            .as_deref()
+            .is_some_and(|u| url_on_origin(u, &key.origin))
+        {
+            all_gone = false;
+        } else if storage_get(page, key, url.as_deref()).await.is_some() {
+            let removed = storage_remove(page, key, url.as_deref()).await;
+            all_gone &= removed && storage_get(page, key, url.as_deref()).await.is_none();
         }
     }
     all_gone
+}
+
+/// [`forget`] from a fresh `about:blank` tab, for when the first tab is
+/// unusable. Cookies are browser-wide, so they can be cleared from there;
+/// storage cannot, so any named key leaves the result false.
+async fn forget_in_blank_tab(browser: &Browser, what: &Capture) -> bool {
+    match browser.new_page("about:blank").await {
+        Ok(blank) => {
+            let cleared = forget(&blank, what).await;
+            let _ = blank.close().await;
+            cleared
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -935,6 +1181,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // ---- pure parts
+
+    const APP: &str = "https://app.example.com";
 
     fn page_check() -> Check {
         Check::PageReached {
@@ -962,6 +1210,9 @@ mod tests {
         for bad in [
             "https://app.example.com/login/step2",
             "https://app.example.com/saml2/acs",
+            "https://app.example.com/Login/step2",
+            "https://app.example.com/SAML2/acs",
+            "http://app.example.com/home",
             "https://login.microsoftonline.com/home",
             "https://evil.com/@app.example.com/home",
             "https://app.example.com.evil.com/home",
@@ -979,13 +1230,190 @@ mod tests {
     }
 
     #[test]
+    fn http_is_accepted_only_for_localhost_names() {
+        let none: [String; 0] = [];
+        assert!(!url_past_sign_in(
+            "http://app.example.com/",
+            "app.example.com",
+            &none
+        ));
+        assert!(url_past_sign_in(
+            "https://app.example.com/",
+            "app.example.com",
+            &none
+        ));
+        assert!(url_past_sign_in(
+            "http://127.0.0.1:8080/",
+            "127.0.0.1",
+            &none
+        ));
+        assert!(url_past_sign_in(
+            "http://localhost:3000/x",
+            "localhost",
+            &none
+        ));
+        assert!(!url_past_sign_in(
+            "http://127.0.0.1:8080/",
+            "localhost",
+            &none
+        ));
+    }
+
+    #[test]
+    fn origins_compare_by_scheme_host_and_port() {
+        assert_eq!(
+            origin_of("https://App.Example.com/a/b?q#f").as_deref(),
+            Some("https://app.example.com")
+        );
+        // Default ports do not matter; other ports do.
+        assert_eq!(
+            origin_of("https://app.example.com:443/").as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            origin_of("http://app.example.com:80/").as_deref(),
+            Some("http://app.example.com")
+        );
+        assert_eq!(
+            origin_of("http://127.0.0.1:8080/x").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            origin_of("https://u:p@[::1]:9443/").as_deref(),
+            Some("https://[::1]:9443")
+        );
+        assert_eq!(origin_of("about:blank"), None);
+        assert_eq!(origin_of("file:///etc/passwd"), None);
+        assert_eq!(origin_of("https:///nohost"), None);
+
+        let app = "https://app.example.com";
+        assert!(url_on_origin("https://app.example.com/home", app));
+        assert!(url_on_origin("HTTPS://APP.example.com:443/x", app));
+        assert!(!url_on_origin("http://app.example.com/home", app));
+        assert!(!url_on_origin("https://app.example.com:8443/home", app));
+        assert!(!url_on_origin("https://login.idp.example/home", app));
+        assert!(!url_on_origin("https://app.example.com.evil.com/", app));
+        assert!(!url_on_origin(
+            "https://evil.com/?https://app.example.com",
+            app
+        ));
+        assert!(!url_on_origin("about:blank", app));
+        assert!(!url_on_origin(app, "not an origin"));
+    }
+
+    #[test]
+    fn storage_keys_on_other_origins_are_different_keys() {
+        let app = StorageKey::local("https://app.example.com", "token");
+        let idp = StorageKey::local("https://idp.example.com", "token");
+        assert_ne!(app, idp);
+        let checks = [Check::StorageKey(app.clone())];
+        let mut s = Snapshot::default();
+        s.storage.insert(idp);
+        let why = evaluate(&checks, &s).unwrap_err();
+        assert!(why.contains("https://app.example.com"), "{why}");
+        s.storage.insert(app);
+        assert!(evaluate(&checks, &s).is_ok());
+    }
+
+    #[test]
+    fn a_bad_storage_origin_is_refused() {
+        let key = StorageKey::local("app.example.com", "k");
+        let spec = SignIn::new(
+            "tool",
+            "https://app.example.com/",
+            SignedIn::new().storage_key(key.clone()),
+            Capture {
+                cookie_urls: vec![],
+                storage: vec![key],
+            },
+        );
+        assert!(matches!(spec.validate(), Err(Error::Input(_))));
+    }
+
+    fn reason_and_next(err: Error) -> (String, String) {
+        let Error::SignIn { reason, next } = err else {
+            panic!("expected a SignIn error, got {err:?}");
+        };
+        (reason, next)
+    }
+
+    #[test]
+    fn failure_reasons_say_what_happened_and_whether_cleanup_worked() {
+        let dir = Path::new("/p/chrome-profile");
+        let five = Duration::from_secs(300);
+
+        let (reason, next) = reason_and_next(stop_error(
+            &Stop::TimedOut("the cookie sid is not set".into()),
+            "mytool",
+            five,
+            Some((true, dir)),
+        ));
+        assert!(
+            reason.contains("did not finish within 5 minutes"),
+            "{reason}"
+        );
+        assert!(reason.contains("the cookie sid is not set"), "{reason}");
+        assert!(
+            reason.contains("were cleared from the Chrome profile"),
+            "{reason}"
+        );
+        assert_eq!(
+            next,
+            "Run `mytool auth login` again and finish signing in within 5 minutes."
+        );
+
+        let (reason, next) = reason_and_next(stop_error(
+            &Stop::Closed,
+            "mytool",
+            five,
+            Some((false, dir)),
+        ));
+        assert!(reason.contains("window was closed"), "{reason}");
+        assert!(
+            reason.contains("could not all be confirmed cleared"),
+            "{reason}"
+        );
+        assert!(reason.contains("/p/chrome-profile"), "{reason}");
+        assert!(next.contains("`mytool auth login`"));
+
+        let (reason, next) = reason_and_next(stop_error(
+            &Stop::KeyMissing("The localStorage key k was not set on https://a.example".into()),
+            "mytool",
+            five,
+            Some((true, dir)),
+        ));
+        assert!(
+            reason.starts_with("The localStorage key k was not set on https://a.example after")
+        );
+        assert!(next.contains("`mytool update`"));
+
+        let (reason, _) = reason_and_next(stop_error(
+            &Stop::TimedOut("x".into()),
+            "t",
+            Duration::from_secs(30),
+            None,
+        ));
+        assert!(reason.contains("within 30 seconds"), "{reason}");
+        assert!(!reason.contains("profile"), "{reason}");
+        assert_eq!(wait_text(Duration::from_secs(60)), "1 minute");
+        assert_eq!(wait_text(Duration::from_secs(61)), "2 minutes");
+        // No stop reason is the Chrome-not-installed advice.
+        let f = Error::SignIn {
+            reason: reason.clone(),
+            next: String::new(),
+        }
+        .failure("t");
+        assert_eq!(f.class, "sign_in");
+    }
+
+    #[test]
     fn cookie_and_storage_checks_need_every_item() {
         let checks = [
             Check::CookiesPresent {
                 url: "https://a.example/".into(),
                 names: vec!["sid".into(), "csrf".into()],
             },
-            Check::StorageKey(StorageKey::local("jwt")),
+            Check::StorageKey(StorageKey::local(APP, "jwt")),
         ];
         let mut s = Snapshot::default();
         s.cookies
@@ -996,20 +1424,20 @@ mod tests {
             .map(|set| set.insert("csrf".into()));
         assert!(evaluate(&checks, &s).unwrap_err().contains("jwt"));
         // The same key in the other area does not count.
-        s.storage.insert(StorageKey::session("jwt"));
+        s.storage.insert(StorageKey::session(APP, "jwt"));
         assert!(evaluate(&checks, &s).is_err());
-        s.storage.insert(StorageKey::local("jwt"));
+        s.storage.insert(StorageKey::local(APP, "jwt"));
         assert!(evaluate(&checks, &s).is_ok());
     }
 
     #[test]
     fn all_checks_must_pass_and_none_means_refusal() {
         let two = [
-            Check::StorageKey(StorageKey::local("a")),
-            Check::StorageKey(StorageKey::local("b")),
+            Check::StorageKey(StorageKey::local(APP, "a")),
+            Check::StorageKey(StorageKey::local(APP, "b")),
         ];
         let mut s = Snapshot::default();
-        s.storage.insert(StorageKey::local("a"));
+        s.storage.insert(StorageKey::local(APP, "a"));
         assert!(evaluate(&two, &s).unwrap_err().contains('b'));
 
         let spec = SignIn::new(
@@ -1029,10 +1457,10 @@ mod tests {
         let ok = SignIn::new(
             "tool",
             "https://a.example/",
-            SignedIn::new().storage_key(StorageKey::local("k")),
+            SignedIn::new().storage_key(StorageKey::local(APP, "k")),
             Capture {
                 cookie_urls: vec![],
-                storage: vec![StorageKey::local("k")],
+                storage: vec![StorageKey::local(APP, "k")],
             },
         );
         assert!(ok.validate().is_ok());
@@ -1117,7 +1545,7 @@ mod tests {
                 expires: None,
             }],
             storage: vec![StorageValue {
-                key: StorageKey::local("jwt"),
+                key: StorageKey::local(APP, "jwt"),
                 value: "TOKEN-SECRET-2".into(),
             }],
             profile_cleared: true,
@@ -1135,16 +1563,26 @@ mod tests {
             assert!(!flag.contains("use-mock-keychain"));
             assert!(!flag.contains("password-store"));
         }
+        // A stand-in executable path, so this needs no Chrome: the builder
+        // only records it, and the launch arguments are what is checked.
         let dir = Path::new("/tmp/w2t-never-created");
-        let config = launch_config(dir, &Options::new());
-        // Chrome may be missing on this machine; then there is nothing to check.
-        if let Ok(config) = config {
-            let text = format!("{config:?}");
-            assert!(text.contains("disable_default_args: true"), "{text}");
-            assert!(!text.contains("use-mock-keychain"), "{text}");
-            assert!(!text.contains("password-store"), "{text}");
-            assert!(text.contains("no-first-run"), "{text}");
-        }
+        let config = launch_builder(dir, &Options::new())
+            .chrome_executable("/usr/bin/true")
+            .build()
+            .expect("the config builds with an explicit executable");
+        let text = format!("{config:?}");
+        assert!(text.contains("disable_default_args: true"), "{text}");
+        assert!(!text.contains("use-mock-keychain"), "{text}");
+        assert!(!text.contains("password-store"), "{text}");
+        assert!(text.contains("no-first-run"), "{text}");
+        assert!(text.contains("enable-automation"), "{text}");
+        // The test-only headless option is the one that keeps chromiumoxide's
+        // defaults (the mock keychain), and it is off by default.
+        let test_cfg = launch_builder(dir, &Options::new().headless_mock_keychain())
+            .chrome_executable("/usr/bin/true")
+            .build()
+            .expect("builds");
+        assert!(format!("{test_cfg:?}").contains("disable_default_args: false"));
     }
 
     #[cfg(unix)]
@@ -1153,20 +1591,30 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let base = test_dir("perm");
         let dir = base.join("tool").join("chrome-profile");
-        prepare_profile_dir(&dir).unwrap();
+        prepare_profile_dir(&dir, "mytool").unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         // Fine again when it already exists.
-        prepare_profile_dir(&dir).unwrap();
+        prepare_profile_dir(&dir, "mytool").unwrap();
         // Group or other access is refused.
         for open in [0o750, 0o705, 0o755] {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(open)).unwrap();
-            assert!(matches!(prepare_profile_dir(&dir), Err(Error::Browser(_))));
+            let (reason, next) = reason_and_next(prepare_profile_dir(&dir, "mytool").unwrap_err());
+            assert!(reason.contains("opened by other users"), "{reason}");
+            assert_eq!(
+                next,
+                format!(
+                    "Run `chmod 700 {}`, then run `mytool auth login` again.",
+                    dir.display()
+                )
+            );
         }
         // A symlink is refused.
         let link = base.join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(prepare_profile_dir(&link).is_err());
+        let (reason, next) = reason_and_next(prepare_profile_dir(&link, "mytool").unwrap_err());
+        assert!(reason.contains("symlink"), "{reason}");
+        assert!(next.contains("mytool auth login"), "{next}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1224,7 +1672,11 @@ mod tests {
                             } else if request.starts_with("GET /blank ") {
                                 (
                                     String::new(),
-                                    "<html><body><div id=\"blank\">b</div></body></html>".into(),
+                                    "<html><body><div id=\"b\">b</div><script>\
+                                     document.getElementById(\"b\").setAttribute(\"data-token\",\
+                                     String(localStorage.getItem(\"w2t_token\")));\
+                                     </script></body></html>"
+                                        .into(),
                                 )
                             } else {
                                 let _ = stream.write_all(
@@ -1284,6 +1736,30 @@ mod tests {
         count
     }
 
+    /// A sign-in against the test server: `start` is a path, `selector` is
+    /// the page element that proves it, and what is captured is the cookie
+    /// URL plus any storage keys given.
+    fn spec_for(server: &Server, start: &str, selector: &str, storage: &[StorageKey]) -> SignIn {
+        let url = server.url(start);
+        SignIn::new(
+            "w2t-test",
+            url.clone(),
+            SignedIn::new().page_past_sign_in("127.0.0.1", &["/login"], selector),
+            Capture {
+                cookie_urls: vec![url],
+                storage: storage.to_vec(),
+            },
+        )
+    }
+
+    fn run_blocking(
+        runtime: &tokio::runtime::Runtime,
+        spec: &SignIn,
+        options: &Options,
+    ) -> Result<Captured> {
+        runtime.block_on(run(spec, options, |line| eprintln!("progress: {line}")))
+    }
+
     /// Drives real headless Chrome (mock keychain, temporary profile,
     /// 127.0.0.1 only). Run with `cargo test -- --ignored`.
     #[test]
@@ -1295,8 +1771,19 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let origin = format!("http://127.0.0.1:{}", server.port);
+        let token = StorageKey::local(&origin, "w2t_token");
+        let options = Options::new()
+            .timeout(Duration::from_secs(60))
+            .profile_dir(&profile)
+            .headless_mock_keychain();
+        let short = Options::new()
+            .timeout(Duration::from_secs(3))
+            .profile_dir(&profile)
+            .headless_mock_keychain();
+
+        // 1. The whole flow: all three checks, capture, then clear.
         let home = server.url("/");
-        let token = StorageKey::local("w2t_token");
         let spec = SignIn::new(
             "w2t-test",
             home.clone(),
@@ -1309,14 +1796,7 @@ mod tests {
                 storage: vec![token.clone()],
             },
         );
-        let options = Options::new()
-            .timeout(Duration::from_secs(60))
-            .profile_dir(&profile)
-            .headless_mock_keychain();
-
-        let captured = runtime
-            .block_on(run(&spec, &options, |line| eprintln!("progress: {line}")))
-            .unwrap();
+        let captured = run_blocking(&runtime, &spec, &options).unwrap();
         eprintln!("captured: {captured:?}");
         assert_eq!(captured.cookies.len(), 1);
         assert_eq!(captured.cookies[0].name, "w2t_sid");
@@ -1325,49 +1805,66 @@ mod tests {
         assert_eq!(captured.storage_value(&token), Some(SECRET_TOKEN));
         assert!(captured.profile_cleared);
 
-        // Chrome is closed: reopen the same profile on a page that sets
-        // nothing. The cookie is gone...
-        let blank = server.url("/blank");
-        let again = SignIn::new(
-            "w2t-test",
-            blank.clone(),
-            SignedIn::new().page_past_sign_in("127.0.0.1", &["/login"], "#blank"),
-            Capture {
-                cookie_urls: vec![blank.clone()],
-                storage: vec![],
-            },
+        // 2. A failed run, cleaned up from a fresh blank tab (as if the
+        //    first tab were gone): the cookie is cleared and the error says
+        //    so. A storage key cannot be cleared from there, so none is named.
+        let never = spec_for(&server, "/", "#never-there", &[]);
+        let err = run_blocking(&runtime, &never, &short.clone().blank_tab_cleanup()).unwrap_err();
+        let (reason, next) = reason_and_next(err);
+        eprintln!("blank-tab failure: {reason}");
+        assert!(
+            reason.contains("did not finish within 3 seconds"),
+            "{reason}"
         );
-        let second = runtime.block_on(run(&again, &options, |_| {})).unwrap();
+        assert!(reason.contains("were cleared"), "{reason}");
+        assert!(next.contains("`w2t-test auth login`"), "{next}");
+        let after_blank =
+            run_blocking(&runtime, &spec_for(&server, "/blank", "#b", &[]), &options).unwrap();
+        assert!(
+            after_blank.cookies.is_empty(),
+            "cookie survived blank-tab cleanup"
+        );
+
+        // 3. A failed run cleaned up through the first tab, with a key.
+        let never = spec_for(&server, "/", "#never-there", std::slice::from_ref(&token));
+        let (reason, _) = reason_and_next(run_blocking(&runtime, &never, &short).unwrap_err());
+        eprintln!("first-tab failure: {reason}");
+        assert!(reason.contains("were cleared"), "{reason}");
+
+        // 4. Reopened on a page that sets nothing, the page itself reports
+        //    the key absent on this origin, and the cookie is gone.
+        let blank = spec_for(&server, "/blank", "#b[data-token=\"null\"]", &[]);
+        let second = run_blocking(&runtime, &blank, &options).unwrap();
         assert!(second.cookies.is_empty(), "cookie survived in the profile");
 
-        // ...and so is the storage key.
-        let key_gone = SignIn::new(
+        // 5. A key on another origin neither satisfies a check nor gets
+        //    cleared: the tab is on 127.0.0.1, the key names localhost.
+        let wrong = StorageKey::local(format!("http://localhost:{}", server.port), "w2t_token");
+        let wrong_spec = SignIn::new(
             "w2t-test",
-            blank,
-            SignedIn::new().storage_key(token),
+            server.url("/"),
+            SignedIn::new().storage_key(wrong.clone()),
             Capture {
                 cookie_urls: vec![],
-                storage: vec![StorageKey::local("w2t_token")],
+                storage: vec![wrong],
             },
         );
-        let quick = Options::new()
-            .timeout(Duration::from_secs(3))
-            .profile_dir(&profile)
-            .headless_mock_keychain();
-        let err = runtime
-            .block_on(run(&key_gone, &quick, |_| {}))
-            .unwrap_err();
+        let (reason, _) = reason_and_next(run_blocking(&runtime, &wrong_spec, &short).unwrap_err());
         assert!(
-            err.to_string().contains("timed out"),
-            "the key was still set: {err}"
+            reason.contains("is not set on http://localhost"),
+            "{reason}"
         );
 
-        // What is left on disk, for the report: Chrome encrypts cookie values
+        // What is left on disk, for the report: Chrome encrypts cookie values,
         // and the HTTP cache keeps page bodies (this test's page embeds the token).
-        let cookie_files = files_containing(&profile, SECRET_COOKIE);
-        let token_files = files_containing(&profile, SECRET_TOKEN);
-        eprintln!("profile files holding the cookie value: {cookie_files}");
-        eprintln!("profile files holding the token value: {token_files}");
+        eprintln!(
+            "profile files holding the cookie value: {}",
+            files_containing(&profile, SECRET_COOKIE)
+        );
+        eprintln!(
+            "profile files holding the token value: {}",
+            files_containing(&profile, SECRET_TOKEN)
+        );
         let _ = std::fs::remove_dir_all(profile.parent().unwrap_or(&profile));
     }
 }
