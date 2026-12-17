@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["__owner__"]
+
+[workspace.dependencies]
+__name__-api = { path = "crates/__name__-api" }
+# The kit's runtime half (sign-in, session, MCP and CLI helpers) is a feature,
+# so the build scripts can use the kit without it. Declared off here, a crate
+# that needs the runtime says `features = ["runtime"]`; a build-dependency
+# takes `w2t-kit.workspace = true` and gets only the version stamp.
+w2t-kit = { path = "__kit__", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "macros"] }
+schemars = "1.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+lto = "thin"
+strip = true

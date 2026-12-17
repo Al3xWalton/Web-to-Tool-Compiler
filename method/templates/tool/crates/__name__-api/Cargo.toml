@@ -1,0 +1,25 @@
+[package]
+name = "__name__-api"
+description = "Client for __App__"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# One fixed library name, so the other crates' `use` lines are the same for
+# every tool.
+[lib]
+name = "app_api"
+
+[dependencies]
+w2t-kit = { workspace = true, features = ["runtime"] }
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+[lints]
+workspace = true
