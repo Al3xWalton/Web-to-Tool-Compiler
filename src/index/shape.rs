@@ -2,8 +2,11 @@
 //!
 //! `Shape::of` reduces a value to its keys and types in memory. A string's
 //! content is dropped, and so are the keys of any object whose keys could be
-//! data (ids, emails, tokens): that object becomes a [`Shape::Map`], which
-//! stores only the shape of its values.
+//! data (ids, emails, tokens, names) becomes a [`Shape::Map`], which stores
+//! only the shape of its values. An object is a map when a key has a character
+//! no field name needs (`.`, `-`, `@`, a space), when it has more than
+//! [`MAX_KEYS`] keys, or when it has three or more keys that all hold one
+//! similar object or array shape (a dictionary keyed by names).
 
 use std::collections::BTreeMap;
 
@@ -200,15 +203,23 @@ fn of_at(value: &Value, depth: usize) -> Shape {
             ),
         },
         Value::Object(map) => {
-            if map.len() <= MAX_KEYS && map.keys().all(|k| key_is_safe(k)) {
+            let shapes: Vec<(&String, Shape)> = if map.len() <= MAX_KEYS {
+                map.iter().map(|(k, v)| (k, of_at(v, depth + 1))).collect()
+            } else {
+                Vec::new()
+            };
+            let as_object = map.len() <= MAX_KEYS
+                && map.keys().all(|k| key_is_safe(k))
+                && !is_dictionary(&shapes.iter().map(|(_, s)| s).collect::<Vec<_>>());
+            if as_object {
                 Shape::Object {
-                    fields: map
-                        .iter()
-                        .map(|(k, v)| {
+                    fields: shapes
+                        .into_iter()
+                        .map(|(k, shape)| {
                             (
                                 k.clone(),
                                 Field {
-                                    shape: of_at(v, depth + 1),
+                                    shape,
                                     optional: false,
                                 },
                             )
@@ -216,29 +227,75 @@ fn of_at(value: &Value, depth: usize) -> Shape {
                         .collect(),
                 }
             } else {
+                // The children are read once: reuse them when they were.
+                let values = if shapes.is_empty() {
+                    map.values()
+                        .take(MAX_SAMPLES)
+                        .map(|v| of_at(v, depth + 1))
+                        .reduce(|a, b| merge(&a, &b))
+                } else {
+                    shapes
+                        .into_iter()
+                        .take(MAX_SAMPLES)
+                        .map(|(_, s)| s)
+                        .reduce(|a, b| merge(&a, &b))
+                };
                 Shape::Map {
-                    values: Box::new(
-                        map.values()
-                            .take(MAX_SAMPLES)
-                            .map(|v| of_at(v, depth + 1))
-                            .reduce(|a, b| merge(&a, &b))
-                            .unwrap_or(Shape::Unknown),
-                    ),
+                    values: Box::new(values.unwrap_or(Shape::Unknown)),
                 }
             }
         }
     }
 }
 
-/// `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`, not all digits, and (beyond the brief)
-/// not a UUID and at most 2 digits, so a key that is an id or a token in
-/// disguise is more likely to be caught.
+/// Whether the values of an object look like the entries of a dictionary
+/// keyed by data: three or more values that are all objects of mostly the
+/// same keys, or all arrays of one merged element shape. A record, whose
+/// values are mixed scalars and differently shaped objects, is not.
+fn is_dictionary(values: &[&Shape]) -> bool {
+    if values.len() < 3 {
+        return false;
+    }
+    if values
+        .iter()
+        .all(|v| matches!(v, Shape::Object { .. } | Shape::Map { .. }))
+    {
+        let all_keys: std::collections::BTreeSet<&String> = values
+            .iter()
+            .filter_map(|v| match v {
+                Shape::Object { fields } => Some(fields.keys()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // Each object must hold at least two thirds of all the keys seen.
+        return values.iter().all(|v| match v {
+            Shape::Object { fields } => fields.len() * 3 >= all_keys.len() * 2,
+            _ => true,
+        });
+    }
+    if values.iter().all(|v| matches!(v, Shape::Array { .. })) {
+        let merged = values
+            .iter()
+            .filter_map(|v| match v {
+                Shape::Array { items } => Some((**items).clone()),
+                _ => None,
+            })
+            .reduce(|a, b| merge(&a, &b));
+        return merged.is_some_and(|m| !matches!(m, Shape::Union { .. } | Shape::Unknown));
+    }
+    false
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]{0,63}$`, not all digits, not a UUID and at most 2
+/// digits, so a key that is an id or a token in disguise is more likely to be
+/// caught. `.` and `-` are not allowed: `jane.doe` and `acme-corp` are names,
+/// where a field name is `snake_case` or `camelCase`.
 fn key_is_safe(k: &str) -> bool {
     let b = k.as_bytes();
     (1..=64).contains(&b.len())
         && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
         && !b.iter().all(u8::is_ascii_digit)
         && b.iter().filter(|c| c.is_ascii_digit()).count() <= 2
         && !super::pattern::is_uuid(k)
@@ -326,7 +383,8 @@ fn normalize(parts: Vec<Shape>) -> Shape {
 
 /// Combine the shapes of two samples of the same thing. A key missing on one
 /// side becomes optional; `null` plus X becomes a union; an object and a map
-/// become a map.
+/// become a map, and so do two objects that together hold more than
+/// [`MAX_KEYS`] keys.
 pub fn merge(a: &Shape, b: &Shape) -> Shape {
     match (a, b) {
         (Shape::Unknown, x) | (x, Shape::Unknown) => x.clone(),
@@ -371,6 +429,17 @@ pub fn merge(a: &Shape, b: &Shape) -> Shape {
                         },
                     );
                 }
+            }
+            if out.len() > MAX_KEYS {
+                // Two samples of one thing that together hold this many keys
+                // are a dictionary seen in pieces.
+                return Shape::Map {
+                    values: Box::new(
+                        out.values()
+                            .take(MAX_SAMPLES)
+                            .fold(Shape::Unknown, |acc, f| merge(&acc, &f.shape)),
+                    ),
+                };
             }
             Shape::Object { fields: out }
         }
@@ -514,9 +583,15 @@ mod tests {
         ));
         assert!(matches!(s(json!({"a1b2c3": 1})), Shape::Map { .. }));
         assert!(matches!(
-            s(json!({"display_name": 1, "x.y-z": 2, "_a": 3})),
+            s(json!({"display_name": 1, "camelCase": 2, "_a": 3})),
             Shape::Object { .. }
         ));
+        for key in ["x.y", "x-y", "a@b", "a b", "jane.doe", "acme-corp"] {
+            assert!(
+                matches!(s(json!({ key: 1 })), Shape::Map { .. }),
+                "{key} should make a map"
+            );
+        }
         assert!(matches!(s(json!({"a".repeat(65): 1})), Shape::Map { .. }));
     }
 
@@ -620,7 +695,7 @@ mod tests {
             s(json!({"a@b.c": {"n": 1}})).compact(200),
             "{[key: string]: {n: number}}"
         );
-        assert_eq!(s(json!({"x-y": 1})).compact(200), "{\"x-y\": number}");
+        assert_eq!(s(json!({"x-y": 1})).compact(200), "{[key: string]: number}");
         assert_eq!(
             s(json!("2024-05-01T10:20:30Z")).compact(200),
             "string(date-time)"
@@ -642,5 +717,102 @@ mod tests {
         for v in ["Zelda", "42", "sk_live"] {
             assert!(!text.contains(v), "{v} leaked into {text}");
         }
+    }
+
+    #[test]
+    fn a_dictionary_keyed_by_names_is_a_map() {
+        // The review's example, with ordinary-looking keys as well.
+        let by_name = s(json!({
+            "john_smith": {"role": "owner", "seen": 1},
+            "jane.doe": {"role": "viewer", "seen": 2},
+            "sam": {"role": "viewer", "seen": 3}
+        }));
+        let Shape::Map { values } = &by_name else {
+            panic!("expected a map, got {by_name:?}");
+        };
+        assert_eq!(obj(values).len(), 2);
+        let text = serde_json::to_string(&by_name).expect("serializes");
+        for name in ["john", "smith", "jane", "doe", "sam"] {
+            assert!(!text.contains(name), "{name} leaked: {text}");
+        }
+        // Three plain keys, each an array of one shape: also a dictionary.
+        assert!(matches!(
+            s(json!({"alice": [1, 2], "bob": [3], "carol": []})),
+            Shape::Map { .. }
+        ));
+        // Two keys are too few to tell.
+        assert!(matches!(
+            s(json!({"alice": {"a": 1}, "bob": {"a": 2}})),
+            Shape::Object { .. }
+        ));
+    }
+
+    #[test]
+    fn records_stay_objects() {
+        // Mixed scalars and differently shaped objects: an ordinary record.
+        let record = s(json!({
+            "id": 1, "name": "x", "created_at": "2024-05-01T10:20:30Z",
+            "term": {"id": 2, "name": "t"},
+            "owner": {"id": 3, "email": "e", "avatar": {"url": "u"}},
+            "settings": {"theme": "dark"},
+            "tags": ["a"], "scores": [1, 2], "notes": [{"id": 1}]
+        }));
+        assert!(matches!(record, Shape::Object { .. }), "{record:?}");
+        // Three arrays of different things are a record too.
+        assert!(matches!(
+            s(json!({"tags": ["a"], "scores": [1], "notes": [{"id": 1}]})),
+            Shape::Object { .. }
+        ));
+        // About 60 fields of mixed types.
+        let mut big = serde_json::Map::new();
+        for i in 0..60 {
+            let value = match i % 5 {
+                0 => json!(i),
+                1 => json!("text"),
+                2 => json!(true),
+                3 => json!({"id": i, "label": "x"}),
+                _ => json!(null),
+            };
+            big.insert(
+                format!(
+                    "field_{}",
+                    char::from(b'a' + u8::try_from(i % 26).expect("small"))
+                ) + &"x".repeat(i / 26),
+                value,
+            );
+        }
+        assert_eq!(big.len(), 60);
+        let shape = Shape::of(&Value::Object(big));
+        assert!(matches!(shape, Shape::Object { .. }), "{shape:?}");
+        // A response that is a list of records is an array of one object.
+        assert!(matches!(
+            s(json!([{"id": 1, "a": {"x": 1}}, {"id": 2, "a": {"x": 2}}])),
+            Shape::Array { .. }
+        ));
+    }
+
+    #[test]
+    fn two_objects_that_together_hold_over_300_keys_merge_into_a_map() {
+        let part = |range: std::ops::Range<u32>| {
+            let fields: serde_json::Map<String, Value> = range
+                .map(|i| {
+                    let name: String =
+                        std::iter::successors(Some(i), |n| (*n >= 26).then(|| n / 26 - 1))
+                            .map(|n| char::from(b'a' + u8::try_from(n % 26).expect("under 26")))
+                            .collect();
+                    (name, json!(1))
+                })
+                .collect();
+            Shape::of(&Value::Object(fields))
+        };
+        let a = part(0..200);
+        let b = part(200..301);
+        assert!(matches!(a, Shape::Object { .. }) && matches!(b, Shape::Object { .. }));
+        assert!(matches!(merge(&a, &b), Shape::Map { .. }));
+        // Within the cap they stay an object.
+        assert!(matches!(
+            merge(&part(0..100), &part(100..200)),
+            Shape::Object { .. }
+        ));
     }
 }

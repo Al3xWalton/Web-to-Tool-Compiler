@@ -38,6 +38,13 @@ const MAX_ENDPOINTS: usize = 5000;
 const MAX_QUERY_VALUES: usize = 10;
 /// Most selector candidates kept.
 const MAX_SELECTORS: usize = 10;
+/// Most distinct page patterns kept; more are counted in `dropped_pages`.
+const MAX_PAGES: usize = 500;
+/// Most landmark selectors kept per page.
+const MAX_LANDMARKS_PER_PAGE: usize = 100;
+/// Most other origins listed; requests to the rest are counted in
+/// `dropped_other_origins`.
+const MAX_OTHER_ORIGINS: usize = 50;
 /// Keys that make an object look like a person or account.
 const NAME_KEYS: [&str; 9] = [
     "name",
@@ -52,10 +59,13 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 3] = [
+pub const LIMITS: [&str; 6] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
     "Only what you browsed: an endpoint that was not requested is not listed.",
     "Requests to origins other than the app's are counted, nothing more.",
+    "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",
+    "Query values are kept only as short lowercase words, never for keys that can carry text or a secret.",
+    "While Chrome is open, other programs on this computer can reach it; close it when done.",
 ];
 
 /// One query key of an endpoint.
@@ -160,6 +170,14 @@ pub struct Index {
     pub skipped_urls: u64,
     /// Requests not kept because the endpoint cap was reached.
     pub dropped_endpoints: u64,
+    /// Page loads not kept because the page cap was reached.
+    pub dropped_pages: u64,
+    /// Landmark selectors not kept because a page or the page cap was full.
+    pub dropped_landmarks: u64,
+    /// Requests to other origins past the cap on listed origins.
+    pub dropped_other_origins: u64,
+    /// Requests lost because too many were in flight at once.
+    pub dropped_requests: u64,
     /// The page patterns loaded.
     pub pages: Vec<Page>,
     /// The app's endpoints.
@@ -208,10 +226,15 @@ pub struct IndexBuilder {
     other: BTreeMap<String, u64>,
     pages: BTreeMap<String, PageAcc>,
     current_page: Option<String>,
-    /// Per `landmarks` call: whether it was a sign-in page, and its selectors.
-    landmarks: Vec<(bool, BTreeSet<String>)>,
+    /// Per page pattern: whether it was a sign-in page, and the selectors seen
+    /// on it over all its loads.
+    landmarks: BTreeMap<String, (bool, BTreeSet<String>)>,
     skipped: u64,
     dropped: u64,
+    dropped_pages: u64,
+    dropped_landmarks: u64,
+    dropped_other: u64,
+    dropped_requests: u64,
     first: Option<u64>,
     last: Option<u64>,
 }
@@ -233,9 +256,13 @@ impl IndexBuilder {
             other: BTreeMap::new(),
             pages: BTreeMap::new(),
             current_page: None,
-            landmarks: Vec::new(),
+            landmarks: BTreeMap::new(),
             skipped: 0,
             dropped: 0,
+            dropped_pages: 0,
+            dropped_landmarks: 0,
+            dropped_other: 0,
+            dropped_requests: 0,
             first: None,
             last: None,
         }
@@ -255,6 +282,24 @@ impl IndexBuilder {
             .any(|p| parsed.path_starts_with(p))
     }
 
+    /// Counts a request to an origin that is not the app's. The origin is
+    /// shown with every host label that holds a digit as `{n}`; at most
+    /// [`MAX_OTHER_ORIGINS`] are listed.
+    fn count_other(&mut self, origin: &str) {
+        let shown = other_origin(origin);
+        if !self.other.contains_key(&shown) && self.other.len() >= MAX_OTHER_ORIGINS {
+            self.dropped_other += 1;
+            return;
+        }
+        *self.other.entry(shown).or_default() += 1;
+    }
+
+    /// Notes requests the recorder lost before they finished (too many in
+    /// flight at once).
+    pub fn lost_in_flight(&mut self, n: u64) {
+        self.dropped_requests += n;
+    }
+
     /// A page load. On an app origin it becomes the current page that later
     /// requests are first seen on.
     pub fn document(&mut self, url: &str, status: u16) {
@@ -264,11 +309,16 @@ impl IndexBuilder {
             return;
         };
         if !self.app_origins.contains(&parsed.origin) {
-            *self.other.entry(parsed.origin).or_default() += 1;
+            self.count_other(&parsed.origin);
             return;
         }
         let page = format!("{}{}", parsed.origin, parsed.path);
         let sign_in = self.is_sign_in(&parsed);
+        if !self.pages.contains_key(&page) && self.pages.len() >= MAX_PAGES {
+            self.dropped_pages += 1;
+            self.current_page = None;
+            return;
+        }
         let acc = self.pages.entry(page.clone()).or_default();
         acc.count += 1;
         acc.statuses.insert(status);
@@ -293,7 +343,7 @@ impl IndexBuilder {
             return;
         };
         if !self.app_origins.contains(&parsed.origin) {
-            *self.other.entry(parsed.origin).or_default() += 1;
+            self.count_other(&parsed.origin);
             return;
         }
         let Some(method) = clean_method(method) else {
@@ -355,9 +405,10 @@ impl IndexBuilder {
         }
     }
 
-    /// The CSS selectors seen on a page. Only pages on an app origin count;
-    /// a selector that is not a plain selector (odd characters, over 120
-    /// characters) is dropped.
+    /// The landmark selectors seen on a page. Only pages on an app origin
+    /// count; a selector that is not one of the forms the recorder can make
+    /// (see [`selector_ok`]) is dropped. They are kept as a set per page
+    /// pattern, at most 100 each, and for at most 500 patterns.
     pub fn landmarks(&mut self, page_url: &str, selectors: Vec<String>) {
         let Some(parsed) = pattern::parse(page_url) else {
             self.skipped += 1;
@@ -367,8 +418,23 @@ impl IndexBuilder {
             return;
         }
         let sign_in = self.is_sign_in(&parsed);
-        let set = selectors.into_iter().filter(|s| selector_ok(s)).collect();
-        self.landmarks.push((sign_in, set));
+        let page = format!("{}{}", parsed.origin, parsed.path);
+        if !self.landmarks.contains_key(&page) && self.landmarks.len() >= MAX_PAGES {
+            self.dropped_landmarks += selectors.len() as u64;
+            return;
+        }
+        let entry = self.landmarks.entry(page).or_default();
+        entry.0 |= sign_in;
+        for s in selectors.into_iter().filter(|s| selector_ok(s)) {
+            if entry.1.contains(&s) {
+                continue;
+            }
+            if entry.1.len() >= MAX_LANDMARKS_PER_PAGE {
+                self.dropped_landmarks += 1;
+            } else {
+                entry.1.insert(s);
+            }
+        }
     }
 
     /// Finish: sort everything and pick the candidates.
@@ -446,6 +512,10 @@ impl IndexBuilder {
             last_seen: self.last.map(rfc3339),
             skipped_urls: self.skipped,
             dropped_endpoints: self.dropped,
+            dropped_pages: self.dropped_pages,
+            dropped_landmarks: self.dropped_landmarks,
+            dropped_other_origins: self.dropped_other,
+            dropped_requests: self.dropped_requests,
             pages,
             endpoints,
             who_am_i: who.into_iter().map(|(_, w)| w).collect(),
@@ -463,7 +533,7 @@ impl IndexBuilder {
     fn selector_candidates(&self) -> Vec<String> {
         let signed: Vec<&BTreeSet<String>> = self
             .landmarks
-            .iter()
+            .values()
             .filter(|(sign_in, _)| !sign_in)
             .map(|(_, s)| s)
             .collect();
@@ -476,7 +546,7 @@ impl IndexBuilder {
             .filter(|s| {
                 !self
                     .landmarks
-                    .iter()
+                    .values()
                     .any(|(sign_in, set)| *sign_in && set.contains(*s))
             })
             .cloned()
@@ -506,8 +576,9 @@ fn clean_token(t: &str) -> String {
     }
 }
 
-/// The MIME type of a `Content-Type` value, without parameters; `other` if it
-/// is not `type/subtype`.
+/// The MIME type of a `Content-Type` value, reduced to a short fixed set so a
+/// crafted type cannot carry text: `application/json`,
+/// `application/*+json`, `text/html`, `text/plain`, `text/other` or `other`.
 fn clean_mime(ct: &str) -> String {
     let mime = ct
         .split(';')
@@ -515,37 +586,26 @@ fn clean_mime(ct: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let ok = mime.len() <= 100
-        && mime.split_once('/').is_some_and(|(a, b)| {
-            [a, b].iter().all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
-            })
-        });
-    if ok { mime } else { "other".into() }
+    match mime.split_once('/') {
+        _ if mime == "application/json" || mime == "text/html" || mime == "text/plain" => mime,
+        Some(("application", sub)) if sub.ends_with("+json") => "application/*+json".into(),
+        Some(("text", _)) => "text/other".into(),
+        _ => "other".into(),
+    }
 }
 
-/// A selector the recorder may send: short, with only the characters of
-/// plain ids, tags and attribute tests.
+/// A selector the recorder can produce: one of the five landmark tags, a
+/// `[role="…"]` of one of the four landmark roles, or a `#id` of a plain id
+/// (see [`record::landmark_ok`]).
 fn selector_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 120
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'_' | b'-' | b'#' | b'.' | b'[' | b']' | b'=' | b'"' | b'\'' | b':' | b' '
-                )
-        })
+    record::landmark_ok(s)
 }
 
-/// 0: an id; 1: a tag with an attribute; 2: anything else.
+/// 0: an id; 1: a role; 2: a tag.
 fn plainness(s: &str) -> u8 {
     if s.starts_with('#') {
         0
-    } else if s.contains('[') && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+    } else if s.starts_with('[') {
         1
     } else {
         2
@@ -611,11 +671,28 @@ impl Index {
                 self.skipped_urls
             ));
         }
-        if self.dropped_endpoints > 0 {
-            md.push_str(&format!(
-                "- Requests dropped past the endpoint cap: {}\n",
-                self.dropped_endpoints
-            ));
+        for (what, n) in [
+            (
+                "Requests dropped past the endpoint cap",
+                self.dropped_endpoints,
+            ),
+            ("Page loads dropped past the page cap", self.dropped_pages),
+            (
+                "Landmarks dropped past the landmark caps",
+                self.dropped_landmarks,
+            ),
+            (
+                "Requests to other origins past the origin cap",
+                self.dropped_other_origins,
+            ),
+            (
+                "Requests lost while too many were in flight",
+                self.dropped_requests,
+            ),
+        ] {
+            if n > 0 {
+                md.push_str(&format!("- {what}: {n}\n"));
+            }
         }
         for l in &self.limits {
             md.push_str(&format!("- {l}\n"));
@@ -700,16 +777,67 @@ impl Index {
             let path = path.to_path_buf();
             move |source| Error::Io { path, source }
         };
+        refuse_symlink(dir)?;
         create_private_dir(dir).map_err(io(dir))?;
+        let json_path = dir.join("index.json");
+        let md_path = dir.join("index.md");
+        refuse_symlink(&json_path)?;
+        refuse_symlink(&md_path)?;
         let json = serde_json::to_string_pretty(self).map_err(|e| Error::Decode {
             what: "the index".into(),
             detail: e.to_string(),
         })?;
-        let json_path = dir.join("index.json");
         write_private(&json_path, json.as_bytes()).map_err(io(&json_path))?;
-        let md_path = dir.join("index.md");
         write_private(&md_path, self.to_markdown().as_bytes()).map_err(io(&md_path))
     }
+}
+
+/// Refuses a path that is a symbolic link, so the index is never written
+/// through a link to somewhere else. A path that does not exist is fine.
+pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::Index {
+            reason: format!("{} is a symbolic link", path.display()),
+            next: "Pass a real folder to --out, or remove the link, and run w2t-index again."
+                .to_owned(),
+        }),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// An origin as listed under "other origins": every host label that holds a
+/// digit becomes `{n}`, so a tenant or account id in a host name is not kept
+/// (`o123456.ingest.example.net` is `{n}.ingest.example.net`). The scheme and
+/// port are kept.
+fn other_origin(origin: &str) -> String {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return "other".into();
+    };
+    let (host, port) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let host: Vec<&str> = host
+        .split('.')
+        .map(|l| {
+            if l.bytes().any(|b| b.is_ascii_digit()) {
+                "{n}"
+            } else {
+                l
+            }
+        })
+        .collect();
+    let mut out = format!("{scheme}://{}", host.join("."));
+    if let Some(p) = port {
+        out.push(':');
+        out.push_str(p);
+    }
+    out
 }
 
 /// A table cell or code span can't hold `|` or a backtick.

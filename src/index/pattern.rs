@@ -16,7 +16,8 @@ pub enum QueryValue {
     Int,
     /// Anything else that is not safe to keep.
     Str,
-    /// A value that cannot carry data: `true`, `false`, or a lowercase word.
+    /// A value that cannot carry data: a short lowercase word (`^[a-z_]{1,24}$`)
+    /// on a key that is not on the free-text and secret list.
     Kept(String),
 }
 
@@ -173,26 +174,60 @@ fn parse_query(q: &str) -> Vec<(String, QueryValue)> {
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (query_key(k), query_value(v))
+            let decoded = percent_decode(k);
+            let key = query_key(decoded.as_deref());
+            // A value is only ever kept for a key that is shown and that
+            // cannot carry free text or a secret.
+            let keep = key != "{key}" && !decoded.as_deref().is_some_and(is_data_key);
+            (key, query_value(v, keep))
         })
         .collect()
 }
 
-/// A key is kept as written (after undoing `%5B`/`%5D` and similar) if it is a
-/// plain name; a key that could carry data becomes `{key}`.
-fn query_key(raw: &str) -> String {
-    let decoded = percent_decode(raw);
-    let ok = decoded.as_deref().is_some_and(|k| {
-        let b = k.as_bytes();
-        b.len() <= 64
-            && b.first()
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-            && b.iter()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'[' | b']'))
-            && b.iter().filter(|c| c.is_ascii_digit()).count() <= 2
-    });
-    match (ok, decoded) {
-        (true, Some(k)) => k,
+/// Keys whose values are free text, names or secrets. Compared ignoring case
+/// and any `[]`.
+const DATA_KEYS: [&str; 29] = [
+    "q",
+    "query",
+    "search",
+    "term",
+    "keyword",
+    "name",
+    "email",
+    "user",
+    "username",
+    "login",
+    "token",
+    "access_token",
+    "key",
+    "api_key",
+    "code",
+    "state",
+    "nonce",
+    "sig",
+    "signature",
+    "session",
+    "sid",
+    "auth",
+    "password",
+    "redirect",
+    "redirect_uri",
+    "return_to",
+    "next",
+    "url",
+    "callback",
+];
+
+fn is_data_key(decoded: &str) -> bool {
+    let k = decoded.replace("[]", "").to_ascii_lowercase();
+    DATA_KEYS.contains(&k.as_str())
+}
+
+/// A key is kept if it is a plain lowercase name (the path-segment rule),
+/// with an optional `[]` suffix; anything else becomes `{key}`.
+fn query_key(decoded: Option<&str>) -> String {
+    match decoded {
+        Some(k) if is_plain_word(k.strip_suffix("[]").unwrap_or(k)) => k.to_string(),
         _ => "{key}".into(),
     }
 }
@@ -215,26 +250,21 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `{int}` for digits; `true`, `false` and digit-free lowercase words are
-/// kept; everything else is `{str}`.
-fn query_value(v: &str) -> QueryValue {
+/// `{int}` for digits. A value is kept only if `keep` is true and it matches
+/// `^[a-z_]{1,24}$`; everything else is `{str}`.
+fn query_value(v: &str, keep: bool) -> QueryValue {
     if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
         return QueryValue::Int;
     }
-    if v == "true" || v == "false" || is_query_word(v) {
+    if keep && is_query_word(v) {
         return QueryValue::Kept(v.to_string());
     }
     QueryValue::Str
 }
 
-/// `^[a-z_][a-z_.\-\[\]]{0,31}$`.
+/// `^[a-z_]{1,24}$`.
 fn is_query_word(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=32).contains(&b.len())
-        && (b[0].is_ascii_lowercase() || b[0] == b'_')
-        && b[1..]
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || matches!(c, b'_' | b'.' | b'-' | b'[' | b']'))
+    (1..=24).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
 }
 
 #[cfg(test)]
@@ -310,27 +340,116 @@ mod tests {
 
     #[test]
     fn query_value_word_rules() {
-        assert_eq!(query_value("a1"), QueryValue::Str);
+        assert_eq!(query_value("a1", true), QueryValue::Str);
+        assert_eq!(query_value("a-b", true), QueryValue::Str);
+        assert_eq!(query_value("a.b", true), QueryValue::Str);
+        assert_eq!(query_value("a[]", true), QueryValue::Str);
+        assert_eq!(query_value("a_b", true), QueryValue::Kept("a_b".into()));
+        assert_eq!(query_value("true", true), QueryValue::Kept("true".into()));
         assert_eq!(
-            query_value("a-b.c_d[]"),
-            QueryValue::Kept("a-b.c_d[]".into())
+            query_value(&"a".repeat(24), true),
+            QueryValue::Kept("a".repeat(24))
         );
-        assert_eq!(
-            query_value(&"a".repeat(32)),
-            QueryValue::Kept("a".repeat(32))
-        );
-        assert_eq!(query_value(&"a".repeat(33)), QueryValue::Str);
-        assert_eq!(query_value("Abc"), QueryValue::Str);
-        assert_eq!(query_value("a b"), QueryValue::Str);
+        assert_eq!(query_value(&"a".repeat(25), true), QueryValue::Str);
+        assert_eq!(query_value("Abc", true), QueryValue::Str);
+        assert_eq!(query_value("a b", true), QueryValue::Str);
+        assert_eq!(query_value("42", true), QueryValue::Int);
+        // A key that carries data never keeps a word.
+        assert_eq!(query_value("alice", false), QueryValue::Str);
+        assert_eq!(query_value("7", false), QueryValue::Int);
+    }
+
+    fn q(url: &str) -> Vec<(String, String)> {
+        p(url)
+            .query
+            .iter()
+            .map(|(k, v)| (k.clone(), v.display()))
+            .collect()
     }
 
     #[test]
-    fn query_keys_that_could_carry_data_are_hidden() {
-        let a = p(
-            "https://a.test/x?include%5B%5D=term&sk_live_ABC123xyz=1&zq@example.invalid=2&%FF=3&a%2=4",
+    fn free_text_and_secret_keys_never_keep_a_value() {
+        for key in DATA_KEYS {
+            for spelled in [
+                key.to_string(),
+                key.to_ascii_uppercase(),
+                format!("{key}[]"),
+            ] {
+                let got = q(&format!("https://a.test/x?{spelled}=alice"));
+                assert_eq!(got.len(), 1, "{spelled}");
+                assert!(
+                    !got[0].1.contains("alice") && got[0].1 == "{str}",
+                    "{spelled} kept its value: {got:?}"
+                );
+            }
+        }
+        // The review's examples.
+        assert_eq!(
+            q("https://a.test/search?q=alice"),
+            vec![("q".to_string(), "{str}".to_string())]
         );
-        let keys: Vec<_> = a.query.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, vec!["include[]", "{key}", "{key}", "{key}", "{key}"]);
+        assert_eq!(
+            q("https://a.test/x?tenant=acme-corp"),
+            vec![("tenant".to_string(), "{str}".to_string())]
+        );
+        // A key that is not on the list keeps a plain word.
+        assert_eq!(
+            q("https://a.test/x?sort=updated_at&order=desc"),
+            vec![
+                ("sort".to_string(), "updated_at".to_string()),
+                ("order".to_string(), "desc".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn query_keys_follow_the_path_segment_rule() {
+        let keys = |url: &str| -> Vec<String> { q(url).into_iter().map(|(k, _)| k).collect() };
+        assert_eq!(
+            keys("https://a.test/x?per_page=1&include[]=a&a.b-c=1&Page=1&_x=1&x1=1&x123=1"),
+            vec![
+                "per_page",
+                "include[]",
+                "a.b-c",
+                "{key}",
+                "{key}",
+                "x1",
+                "{key}"
+            ]
+        );
+        // A token-like key from the review, and a long key.
+        assert_eq!(keys("https://a.test/x?Xk_fQmZpTHdhcGp=1"), vec!["{key}"]);
+        assert_eq!(
+            keys(&format!("https://a.test/x?{}=1", "a".repeat(33))),
+            vec!["{key}"]
+        );
+        assert_eq!(
+            keys(&format!("https://a.test/x?{}=1", "a".repeat(32))),
+            vec!["a".repeat(32)]
+        );
+        // A key that is hidden never keeps a value, even a plain word.
+        assert_eq!(
+            q("https://a.test/x?Xk_fQmZpTHdhcGp=alice"),
+            vec![("{key}".to_string(), "{str}".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_username_as_a_path_word_is_a_known_residual() {
+        // No rule can tell a lowercase username from API vocabulary; the
+        // index's `limits` say so.
+        assert_eq!(
+            p("https://a.test/u/johnsmith/inbox").path,
+            "/u/johnsmith/inbox"
+        );
+        assert_eq!(
+            p("https://a.test/u/JohnSmith/inbox").path,
+            "/u/{token}/inbox"
+        );
+        assert_eq!(
+            p("https://a.test/u/john_smith420/inbox").path,
+            "/u/{token}/inbox"
+        );
     }
 
     #[test]

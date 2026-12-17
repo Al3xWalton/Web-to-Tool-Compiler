@@ -62,6 +62,19 @@ async fn play_the_user(browser: &Browser, page: &Page, base: &str) -> TestResult
     Ok(())
 }
 
+/// The profile folders of runs, which must all be gone after a run.
+fn profiles_left() -> Vec<String> {
+    std::fs::read_dir(index::flow::profile_parent())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("p-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn assert_index(index: &Index, base: &str) {
     let get = |path: &str| {
         index
@@ -213,9 +226,13 @@ async fn index_run_writes_the_index_and_removes_the_profile() -> TestResult {
     eprintln!("summary: {summary:?}");
     assert_eq!(summary.stopped, Stop::Closed);
     assert!(summary.endpoints >= 2 && summary.pages >= 2, "{summary:?}");
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
     assert!(
-        !out.join(index::flow::PROFILE_DIR).exists(),
-        "the profile was removed"
+        std::fs::read_dir(&out)?.flatten().all(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name == "index.json" || name == "index.md"
+        }),
+        "only the two index files are in the out folder"
     );
     assert_no_values(&out);
     let json: serde_json::Value =
@@ -226,13 +243,25 @@ async fn index_run_writes_the_index_and_removes_the_profile() -> TestResult {
             .is_some_and(|s| s.iter().any(|v| v == "#notes"))
     );
 
-    // A leftover profile folder is refused, and left alone.
-    let leftover = out.join(index::flow::PROFILE_DIR);
-    std::fs::create_dir_all(&leftover)?;
-    std::fs::write(leftover.join("keep"), "x")?;
-    let err = index::run(&options, |_| {}).await.expect_err("refused");
-    assert_eq!(err.class(), "index");
-    assert!(leftover.join("keep").exists(), "the folder was not touched");
+    // The leftover of a killed run is swept when the next run starts.
+    let parent = index::flow::profile_parent();
+    let stale = parent.join("p-00000000deadbeef");
+    std::fs::create_dir_all(&stale)?;
+    std::fs::write(stale.join("Cookies"), "a live sign-in")?;
+    let mut short = options.clone();
+    short.timeout = Duration::from_secs(3);
+    let lines = std::cell::RefCell::new(Vec::new());
+    index::run(&short, |line| lines.borrow_mut().push(line.to_owned())).await?;
+    assert!(!stale.exists(), "the leftover profile was removed");
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|l| l.contains("Removed 1 leftover Chrome profile")),
+        "{:?}",
+        lines.borrow()
+    );
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
 
     app.stop();
     std::fs::remove_dir_all(&dir)?;
@@ -255,10 +284,39 @@ async fn index_run_removes_the_profile_when_writing_fails() -> TestResult {
     let err = index::run(&options, |_| {}).await.expect_err("write fails");
     eprintln!("error: {err}");
     assert_eq!(err.class(), "io");
-    assert!(
-        !out.join(index::flow::PROFILE_DIR).exists(),
-        "the profile was removed"
-    );
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
+    app.stop();
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// SIGTERM stops a run like Ctrl-C: the index is written and the profile
+/// removed. The test sends the signal to its own process with `kill`; the run
+/// has registered a handler before Chrome starts, so the process survives.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs Google Chrome; run with --ignored"]
+async fn index_run_stops_cleanly_on_sigterm() -> TestResult {
+    let app = fake_app::FakeApp::start(0)?;
+    let dir = temp_dir("term");
+    let out = dir.join("evidence");
+    let mut options = Options::new(format!("{}/login", app.url()), &out);
+    options.headless = true;
+    options.timeout = Duration::from_secs(60);
+    let user = async |_: &Browser, _: &Page| {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status();
+    };
+    let summary = tokio::time::timeout(
+        Duration::from_secs(120),
+        index::flow::run_with_user(&options, |_| {}, user),
+    )
+    .await??;
+    assert_eq!(summary.stopped, Stop::Interrupted);
+    assert!(out.join("index.json").exists());
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
     app.stop();
     std::fs::remove_dir_all(&dir)?;
     Ok(())

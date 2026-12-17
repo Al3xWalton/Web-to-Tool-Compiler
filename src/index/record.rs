@@ -10,7 +10,8 @@
 //! (which reduces it to a layout at once) and drops it.
 //!
 //! What it never reads, logs or stores: cookie, header or storage values,
-//! request bodies and page text. The one script it runs in a page reads DOM
+//! request bodies (Chrome sends them regardless; see [`network_enable`]) and
+//! page text. The one script it runs in a page reads DOM
 //! structure only (see [`LANDMARK_SCRIPT`]).
 //!
 //! A closed window shows up as the browser having no pages left (or the
@@ -26,8 +27,8 @@ use base64::Engine as _;
 use chromiumoxide::Page;
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::network::{
-    EnableParams, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, GetResponseBodyParams, ResourceType,
+    EnableParams, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::EventLoadEventFired;
 use futures::future::{Either, select};
@@ -50,6 +51,9 @@ const GONE_AFTER: u32 = 3;
 const DRAIN: Duration = Duration::from_millis(400);
 /// Requests waiting for their end, per page, before the oldest are forgotten.
 const MAX_PENDING: usize = 5000;
+/// How many of the oldest waiting requests are forgotten at once when the
+/// limit is reached.
+const EVICT: usize = 500;
 
 /// The script that finds landmarks. It reads DOM structure only: which
 /// landmark tags and roles exist, and the `id` of each landmark element. It
@@ -133,12 +137,17 @@ struct Pending {
     /// The encoded length from a `loadingFinished` that arrived before the
     /// response did.
     finished_early: Option<f64>,
+    /// The decoded bytes seen so far in `dataReceived` events.
+    received: u64,
+    /// Order of arrival, to forget the oldest first.
+    seq: u64,
 }
 
 /// One event of one page.
 enum Event {
     Will(Arc<EventRequestWillBeSent>),
     Response(Arc<EventResponseReceived>),
+    Data(Arc<EventDataReceived>),
     Finished(Arc<EventLoadingFinished>),
     Failed(Arc<EventLoadingFailed>),
     Loaded,
@@ -208,7 +217,7 @@ impl Recorder {
         let fail = |what: &str, e: chromiumoxide::error::CdpError| {
             chrome_error(&format!("could not listen to a tab: {what} ({e})"))
         };
-        page.execute(EnableParams::default())
+        page.execute(network_enable())
             .await
             .map_err(|e| fail("Network.enable", e))?;
         let will = page
@@ -221,6 +230,11 @@ impl Recorder {
             .await
             .map_err(|e| fail("responseReceived", e))?
             .map(Event::Response);
+        let data = page
+            .event_listener::<EventDataReceived>()
+            .await
+            .map_err(|e| fail("dataReceived", e))?
+            .map(Event::Data);
         let finished = page
             .event_listener::<EventLoadingFinished>()
             .await
@@ -239,6 +253,7 @@ impl Recorder {
         let events = futures::stream::select_all(vec![
             will.boxed(),
             response.boxed(),
+            data.boxed(),
             finished.boxed(),
             failed.boxed(),
             loaded.boxed(),
@@ -304,6 +319,17 @@ impl Recorder {
     }
 }
 
+/// `Network.enable` with `maxPostDataSize: 0`, which asks Chrome to leave the
+/// request body out of `requestWillBeSent`. Measured against Chrome: this only
+/// covers the legacy `postData` string, which chromiumoxide's `Request` does
+/// not even have. Chrome still sends `postDataEntries` whatever the limit, so
+/// the real protection is that the recorder never reads them: an event is
+/// reduced to its method and URL and dropped.
+#[doc(hidden)]
+pub fn network_enable() -> EnableParams {
+    EnableParams::builder().max_post_data_size(0).build()
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -318,9 +344,10 @@ fn chrome_error(reason: &str) -> Error {
 /// One page's events, until the page goes away.
 async fn watch(shared: Arc<Shared>, page: Page, mut events: impl Stream<Item = Event> + Unpin) {
     let mut pending: HashMap<String, Pending> = HashMap::new();
+    let mut seq: u64 = 0;
     while let Some(event) = events.next().await {
         match event {
-            Event::Will(ev) => on_will(&shared, &mut pending, &ev),
+            Event::Will(ev) => on_will(&shared, &mut pending, &mut seq, &ev),
             Event::Response(ev) => {
                 // The events come on separate streams, so a request can
                 // finish "before" its response is seen: it waits for it.
@@ -329,6 +356,13 @@ async fn watch(shared: Arc<Shared>, page: Page, mut events: impl Stream<Item = E
                 let early = pending.get(&id).and_then(|p| p.finished_early);
                 if let Some(len) = early {
                     on_finished(&shared, &page, &mut pending, &id, len).await;
+                }
+            }
+            Event::Data(ev) => {
+                if let Some(p) = pending.get_mut(ev.request_id.inner()) {
+                    p.received = p
+                        .received
+                        .saturating_add(u64::try_from(ev.data_length).unwrap_or(0));
                 }
             }
             Event::Finished(ev) => {
@@ -360,7 +394,12 @@ fn is_web(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-fn on_will(shared: &Shared, pending: &mut HashMap<String, Pending>, ev: &EventRequestWillBeSent) {
+fn on_will(
+    shared: &Shared,
+    pending: &mut HashMap<String, Pending>,
+    seq: &mut u64,
+    ev: &EventRequestWillBeSent,
+) {
     let id = ev.request_id.inner().clone();
     // A redirect reuses the request id: the hop that was redirected ends here.
     if let Some(redirect) = &ev.redirect_response {
@@ -382,6 +421,8 @@ fn on_will(shared: &Shared, pending: &mut HashMap<String, Pending>, ev: &EventRe
                     status: u16::try_from(redirect.status).ok(),
                     mime: Some(redirect.mime_type.clone()),
                     finished_early: None,
+                    received: 0,
+                    seq: 0,
                 },
                 None,
             );
@@ -391,8 +432,9 @@ fn on_will(shared: &Shared, pending: &mut HashMap<String, Pending>, ev: &EventRe
         return;
     }
     if pending.len() >= MAX_PENDING {
-        pending.clear();
+        evict_oldest(shared, pending);
     }
+    *seq += 1;
     pending.insert(
         id,
         Pending {
@@ -406,8 +448,24 @@ fn on_will(shared: &Shared, pending: &mut HashMap<String, Pending>, ev: &EventRe
             status: None,
             mime: None,
             finished_early: None,
+            received: 0,
+            seq: *seq,
         },
     );
+}
+
+/// Forgets the oldest [`EVICT`] waiting requests and counts them in the index.
+fn evict_oldest(shared: &Shared, pending: &mut HashMap<String, Pending>) {
+    let mut order: Vec<u64> = pending.values().map(|p| p.seq).collect();
+    order.sort_unstable();
+    let Some(&cut) = order.get(EVICT.min(order.len()).saturating_sub(1)) else {
+        return;
+    };
+    let before = pending.len();
+    pending.retain(|_, p| p.seq > cut);
+    shared
+        .builder()
+        .lost_in_flight(u64::try_from(before - pending.len()).unwrap_or(0));
 }
 
 fn on_response(
@@ -441,12 +499,17 @@ async fn on_finished(
     let Some(p) = pending.remove(id) else {
         return;
     };
-    let wants_body = shared.is_app(&p.url)
+    let json_body = shared.is_app(&p.url)
         && p.mime.as_deref().is_some_and(is_json_mime)
         && p.status
-            .is_some_and(|s| (200..300).contains(&s) && s != 204)
-        && encoded_len < MAX_BODY as f64;
-    if !wants_body {
+            .is_some_and(|s| (200..300).contains(&s) && s != 204);
+    if !json_body {
+        emit(shared, p, None);
+        return;
+    }
+    // Too large: skipped before Chrome is asked for the body.
+    if encoded_len >= MAX_BODY as f64 || p.received >= MAX_BODY as u64 {
+        shared.failed.fetch_add(1, Ordering::Relaxed);
         emit(shared, p, None);
         return;
     }
@@ -526,6 +589,12 @@ async fn landmarks(shared: &Shared, page: &Page) {
     let Ok(raw) = result.into_value::<String>() else {
         return;
     };
+    // The page may have navigated while the script ran: what it saw then
+    // belongs to another page, or to another origin. Drop it.
+    match page.url().await {
+        Ok(Some(after)) if after == url && shared.is_app(&after) => {}
+        _ => return,
+    }
     let selectors = landmark_selectors(&raw);
     shared.builder().landmarks(&url, selectors);
 }
@@ -547,7 +616,11 @@ pub fn landmark_selectors(raw: &str) -> Vec<String> {
     out
 }
 
-fn landmark_ok(s: &str) -> bool {
+/// Whether `s` is one of the forms the landmark script can produce: a landmark
+/// tag, a landmark `[role="…"]`, or `#id` where the id matches
+/// `^[A-Za-z][A-Za-z0-9_-]*$`, is at most 32 characters and has at most 2
+/// digits.
+pub(super) fn landmark_ok(s: &str) -> bool {
     if LANDMARK_TAGS.contains(&s) {
         return true;
     }
@@ -558,12 +631,12 @@ fn landmark_ok(s: &str) -> bool {
         return LANDMARK_ROLES.contains(&role);
     }
     s.strip_prefix('#').is_some_and(|id| {
-        !id.is_empty()
-            && id.len() <= 64
-            && id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        let b = id.as_bytes();
+        (1..=32).contains(&b.len())
+            && b[0].is_ascii_alphabetic()
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && b.iter().filter(|c| c.is_ascii_digit()).count() <= 2
     })
 }
 
@@ -594,7 +667,8 @@ mod tests {
 
     #[test]
     fn landmark_output_keeps_only_plain_forms() {
-        let raw = r##"["header","nav","main","#notes","[role=\"banner\"]","[role=\"button\"]","#user-42","#Jane Smith","#1abc","div","[aria-label=\"Jane\"]","#"]"##;
+        let raw = r##"["header","nav","main","#notes","[role=\"banner\"]","[role=\"button\"]","#user-42","#user-4829","#Jane Smith","#1abc","div","[aria-label=\"Jane\"]","#",
+"#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]"##;
         assert_eq!(
             landmark_selectors(raw),
             vec![
@@ -614,6 +688,12 @@ mod tests {
         assert!(landmark_selectors("{\"a\":1}").is_empty());
         assert!(landmark_selectors("[1,2]").is_empty());
         assert_eq!(landmark_selectors("[\"main\",\"main\"]"), vec!["main"]);
+    }
+
+    #[test]
+    fn network_is_enabled_without_request_bodies() {
+        let json = serde_json::to_string(&network_enable()).unwrap();
+        assert_eq!(json, r#"{"maxPostDataSize":0}"#);
     }
 
     #[test]

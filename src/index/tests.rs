@@ -5,6 +5,14 @@ use serde_json::json;
 
 const APP: &str = "https://notes.example.com";
 
+/// A distinct lowercase word for each number (`a`, `b`, … `z`, `aa`, …), with
+/// no digits, so it passes the path rule as it is.
+fn word(i: u32) -> String {
+    std::iter::successors(Some(i), |n| (*n >= 26).then(|| n / 26 - 1))
+        .map(|n| char::from(b'a' + u8::try_from(n % 26).expect("under 26")))
+        .collect()
+}
+
 fn builder() -> IndexBuilder {
     IndexBuilder::new(vec![APP.into()], vec!["/login".into(), "/Auth".into()])
 }
@@ -269,7 +277,7 @@ fn selector_candidates_are_common_to_signed_in_pages_and_absent_from_sign_in() {
         s(&[
             "nav",
             "#global_nav",
-            "a[aria-label=\"Home\"]",
+            "[role=\"banner\"]",
             "main",
             "#only-here",
             "body > bad",
@@ -277,40 +285,231 @@ fn selector_candidates_are_common_to_signed_in_pages_and_absent_from_sign_in() {
     );
     b.landmarks(
         "https://notes.example.com/notes/4",
-        s(&[
-            "nav",
-            "#global_nav",
-            "a[aria-label=\"Home\"]",
-            "main",
-            "div",
-        ]),
+        s(&["nav", "#global_nav", "[role=\"banner\"]", "main", "div"]),
     );
     b.landmarks("https://cdn.example.com/x", s(&["#other-origin"]));
     let idx = b.finish();
     // `nav` is on the sign-in page, `div` and `#only-here` are not common.
     assert_eq!(
         idx.selectors,
-        vec!["#global_nav", "a[aria-label=\"Home\"]", "main"]
+        vec!["#global_nav", "[role=\"banner\"]", "main"]
     );
 }
 
 #[test]
 fn selector_candidates_are_capped_and_ordered_plainest_first() {
     let mut b = builder();
-    let mut sels: Vec<String> = (0..8)
-        .map(|i| format!("tag{}", "x".repeat(i + 1)))
+    let mut sels: Vec<String> = ["header", "nav", "main", "aside", "footer"]
+        .iter()
+        .map(|t| (*t).to_string())
         .collect();
     sels.extend((0..8).map(|i| format!("#id{}", "y".repeat(i + 1))));
-    sels.push("p[role=\"main\"]".into());
+    sels.extend(["banner", "navigation", "main", "contentinfo"].map(|r| format!("[role=\"{r}\"]")));
     b.landmarks("https://notes.example.com/a", sels.clone());
     let idx = b.finish();
     assert_eq!(idx.selectors.len(), 10);
     assert!(idx.selectors[..8].iter().all(|s| s.starts_with('#')));
-    assert_eq!(idx.selectors[8], "p[role=\"main\"]");
-    assert!(idx.selectors[9].starts_with("tag"));
+    assert!(idx.selectors[8].starts_with("[role="));
+    assert!(idx.selectors[9].starts_with("[role="));
     let mut none = builder();
     none.landmarks("https://notes.example.com/login", vec!["#a".into()]);
     assert!(none.finish().selectors.is_empty());
+}
+
+#[test]
+fn selectors_are_only_the_forms_the_recorder_can_make() {
+    for ok in [
+        "header",
+        "nav",
+        "main",
+        "aside",
+        "footer",
+        "[role=\"banner\"]",
+        "[role=\"contentinfo\"]",
+        "#notes",
+        "#global_nav",
+        "#user-42",
+        "#a",
+    ] {
+        assert!(selector_ok(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "div",
+        "a[aria-label=\"Home\"]",
+        "[role=\"button\"]",
+        "nav main",
+        "#user-4829",
+        "#1abc",
+        "#_x",
+        "#",
+        "#Jane Smith",
+        &format!("#{}", "a".repeat(33)),
+        "body > bad",
+    ] {
+        assert!(!selector_ok(bad), "{bad}");
+    }
+    assert!(selector_ok(&format!("#{}", "a".repeat(32))));
+}
+
+#[test]
+fn landmarks_are_a_set_per_page_with_caps() {
+    let mut b = builder();
+    // The same page loaded many times holds one set.
+    for _ in 0..1000 {
+        b.landmarks(
+            "https://notes.example.com/a/1",
+            vec!["nav".into(), "main".into()],
+        );
+    }
+    assert_eq!(b.landmarks.len(), 1);
+    assert_eq!(b.landmarks.values().next().expect("one").1.len(), 2);
+    // At most 100 ids per page; the rest are counted.
+    let many: Vec<String> = (0..130u32).map(|i| format!("#a{}", word(i))).collect();
+    b.landmarks("https://notes.example.com/b", many);
+    // At most 500 pages; the rest are counted.
+    for i in 0..600u32 {
+        b.landmarks(
+            &format!("https://notes.example.com/p/{}", word(i)),
+            vec!["nav".into()],
+        );
+    }
+    let idx = b.finish();
+    assert_eq!(idx.dropped_landmarks, 30 + (600 + 2 - 500));
+}
+
+#[test]
+fn pages_are_capped_and_the_rest_counted() {
+    let mut b = builder();
+    for i in 0..520u32 {
+        b.document(&format!("https://notes.example.com/p/{}", word(i)), 200);
+    }
+    // A page already kept still counts.
+    b.document("https://notes.example.com/p/a", 200);
+    let idx = b.finish();
+    assert_eq!(idx.pages.len(), 500);
+    assert_eq!(idx.dropped_pages, 20);
+    assert_eq!(
+        idx.pages
+            .iter()
+            .find(|p| p.pattern.ends_with("/p/a"))
+            .map(|p| p.count),
+        Some(2)
+    );
+    assert!(
+        idx.to_markdown()
+            .contains("Page loads dropped past the page cap: 20")
+    );
+}
+
+#[test]
+fn lost_in_flight_requests_are_counted() {
+    let mut b = builder();
+    b.lost_in_flight(500);
+    b.lost_in_flight(500);
+    let idx = b.finish();
+    assert_eq!(idx.dropped_requests, 1000);
+    assert!(idx.to_markdown().contains("too many were in flight: 1000"));
+}
+
+#[test]
+fn mime_types_are_a_short_fixed_set() {
+    for (given, want) in [
+        ("application/json; charset=utf-8", "application/json"),
+        ("Application/JSON", "application/json"),
+        ("application/vnd.api+json", "application/*+json"),
+        ("application/vnd.acme-corp.u123+json", "application/*+json"),
+        ("text/html; charset=utf-8", "text/html"),
+        ("text/plain", "text/plain"),
+        ("text/x-john-smith", "text/other"),
+        ("text/css", "text/other"),
+        ("application/vnd.tenant-acme.v2", "other"),
+        ("image/png", "other"),
+        ("application/x-sk_live_ABC123", "other"),
+        ("", "other"),
+        ("garbage", "other"),
+    ] {
+        assert_eq!(clean_mime(given), want, "{given}");
+    }
+}
+
+#[test]
+fn other_origins_drop_digit_labels_and_are_capped() {
+    assert_eq!(
+        other_origin("https://o123456.ingest.example.net"),
+        "https://{n}.ingest.example.net"
+    );
+    assert_eq!(
+        other_origin("http://127.0.0.1:8080"),
+        "http://{n}.{n}.{n}.{n}:8080"
+    );
+    assert_eq!(
+        other_origin("https://cdn.example.com"),
+        "https://cdn.example.com"
+    );
+    let mut b = builder();
+    get(
+        &mut b,
+        "https://o123456.ingest.example.net/api/1/envelope?x=1",
+        None,
+    );
+    get(
+        &mut b,
+        "https://o999.ingest.example.net/api/1/envelope",
+        None,
+    );
+    // 60 more distinct hosts, only 49 more fit.
+    for i in 0..60 {
+        get(
+            &mut b,
+            &format!("https://h{}.example.org/x", "x".repeat(i + 1)),
+            None,
+        );
+    }
+    let idx = b.finish();
+    assert_eq!(idx.other_origins.len(), 50);
+    let sentry = idx
+        .other_origins
+        .iter()
+        .find(|o| o.origin == "https://{n}.ingest.example.net")
+        .expect("collapsed");
+    assert_eq!(sentry.count, 2);
+    assert_eq!(idx.dropped_other_origins, 11);
+    let json = serde_json::to_string(&idx).expect("serializes");
+    assert!(!json.contains("123456") && !json.contains("o999"));
+}
+
+#[test]
+fn write_refuses_links() {
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("w2t-index-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).expect("dirs");
+    let idx = builder().finish();
+    // A linked out folder.
+    let out = base.join("out");
+    symlink(&real, &out).expect("link");
+    let err = idx.write(&out).expect_err("refused");
+    assert_eq!(err.class(), "index");
+    assert!(std::fs::read_dir(&real).expect("reads").next().is_none());
+    // A linked index.json or index.md, even a dangling one.
+    for name in ["index.json", "index.md"] {
+        let dir = base.join(format!("dir-{name}"));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = base.join(format!("target-{name}"));
+        std::fs::write(&target, "keep").expect("target");
+        symlink(&target, dir.join(name)).expect("link");
+        let err = idx.write(&dir).expect_err("refused");
+        assert_eq!(err.class(), "index", "{name}");
+        assert_eq!(std::fs::read_to_string(&target).expect("reads"), "keep");
+        let dangling = base.join(format!("dangling-{name}"));
+        std::fs::create_dir_all(&dangling).expect("dir");
+        symlink(base.join("nowhere"), dangling.join(name)).expect("link");
+        assert!(idx.write(&dangling).is_err(), "{name}");
+        assert!(!base.join("nowhere").exists());
+    }
+    std::fs::remove_dir_all(&base).expect("cleanup");
 }
 
 #[test]
@@ -397,6 +596,48 @@ fn fake_app_index() -> Index {
         "https://tracker.example.com/collect?u=Zelda%20Quixote",
         None,
     );
+    // The review's examples.
+    get(&mut b, "https://notes.example.com/search?q=alice", None);
+    get(
+        &mut b,
+        "https://notes.example.com/api/v1/x?tenant=acme-corp",
+        None,
+    );
+    get(
+        &mut b,
+        "https://notes.example.com/api/v1/y?Xk_fQmZpTHdhcGp=1",
+        None,
+    );
+    get(
+        &mut b,
+        "https://notes.example.com/api/v1/groups",
+        Some(&json!({
+            "john_smith": {"role": "owner", "seen": 1},
+            "jane.doe": {"role": "viewer", "seen": 2},
+            "sam_jones": {"role": "viewer", "seen": 3}
+        })),
+    );
+    get(
+        &mut b,
+        "https://o123456.ingest.example.net/api/1/envelope",
+        None,
+    );
+    b.landmarks(
+        "https://notes.example.com/dashboard",
+        vec!["#user-4829".into(), "#global_nav".into(), "nav".into()],
+    );
+    b.landmarks(
+        "https://notes.example.com/other",
+        vec!["#user-4829".into(), "#global_nav".into(), "nav".into()],
+    );
+    b.request(
+        "GET",
+        "https://notes.example.com/api/v1/z",
+        "XHR",
+        200,
+        Some("application/vnd.acme-corp.u123+json"),
+        None,
+    );
     b.finish()
 }
 
@@ -416,6 +657,18 @@ fn no_value_reaches_the_index() {
         "4412",
         "2024-01-02",
         "Inbox",
+        "alice",
+        "acme",
+        "Xk_fQ",
+        "john",
+        "smith",
+        "jane",
+        "doe",
+        "sam_jones",
+        "123456",
+        "o123",
+        "user-4829",
+        "4829",
     ] {
         assert!(
             !json.contains(secret),
@@ -453,4 +706,32 @@ fn markdown_for_a_small_app() {
     assert!(md.contains("- `#global_nav`"));
     assert!(md.contains("`https://tracker.example.com`: 1 requests"));
     assert!(md.contains("Values are never recorded"));
+    assert!(md.contains("a username or slug in a path may still show"));
+    assert!(md.contains("other programs on this computer can reach it"));
+    assert!(md.contains("`https://{n}.ingest.example.net`: 1 requests"));
+}
+
+#[test]
+fn a_username_as_a_path_word_may_stay_and_the_limits_say_so() {
+    // No rule can tell `johnsmith` from API vocabulary: it stays, and the
+    // index's own `limits` text says a username in a path may show.
+    let mut b = builder();
+    get(&mut b, "https://notes.example.com/u/johnsmith/inbox", None);
+    let idx = b.finish();
+    assert_eq!(idx.endpoints[0].path, "/u/johnsmith/inbox");
+    assert!(
+        idx.limits
+            .iter()
+            .any(|l| l.contains("a username or slug in a path may still show"))
+    );
+    // With digits or capitals it is caught.
+    let mut b = builder();
+    get(&mut b, "https://notes.example.com/u/JohnSmith/inbox", None);
+    get(
+        &mut b,
+        "https://notes.example.com/u/john_smith1985/inbox",
+        None,
+    );
+    let idx = b.finish();
+    assert!(idx.endpoints.iter().all(|e| e.path == "/u/{token}/inbox"));
 }

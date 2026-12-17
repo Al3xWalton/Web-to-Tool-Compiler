@@ -13,7 +13,8 @@ use w2t_kit::index::{self, Options};
 
 /// What the user is told once Chrome is open.
 const GUIDE: &str = "Chrome is open. Sign in, then visit the pages the tool should read; \
-open an item or two of each kind. Close the Chrome window when you're done.";
+open an item or two of each kind. Close the Chrome window when you're done. \
+While Chrome is open, other programs on this computer can reach it; close it when done.";
 
 /// Record what an app's pages request, to index its API.
 #[derive(Debug, Parser)]
@@ -31,7 +32,7 @@ struct Args {
     #[arg(long = "sign-in-path")]
     sign_in_paths: Vec<String>,
     /// Stop on its own after this many minutes.
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=720))]
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=240))]
     minutes: u64,
 }
 
@@ -146,5 +147,12 @@ mod tests {
         assert!(parse(&["--out", "ev"]).is_err());
         assert!(parse(&["http://a.example/", "--out", "ev", "--minutes", "0"]).is_err());
         assert!(parse(&["http://a.example/", "--out", "ev", "--minutes", "x"]).is_err());
+        assert!(parse(&["http://a.example/", "--out", "ev", "--minutes", "240"]).is_ok());
+        assert!(parse(&["http://a.example/", "--out", "ev", "--minutes", "241"]).is_err());
+    }
+
+    #[test]
+    fn the_start_message_warns_that_chrome_is_reachable() {
+        assert!(GUIDE.contains("other programs on this computer can reach it"));
     }
 }

@@ -1,6 +1,14 @@
 //! The whole `w2t-index` flow: a fresh Chrome profile, a visible Chrome, the
 //! recording, the index on disk, and a clean-up that always happens.
+//!
+//! The Chrome profile holds the live signed-in session, so it lives in a
+//! private folder of its own (`<temp>/w2t-index/`, mode 0700, ours, not a
+//! link), never next to the index. Each run makes a fresh randomly named
+//! child there and holds a lock on it; a run starts by removing the children
+//! of runs that were killed. Ctrl-C, SIGTERM and SIGHUP are listened for
+//! before Chrome starts, so a stopped run still cleans up.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,8 +22,9 @@ use super::{Index, pattern};
 use crate::error::{Error, Result};
 use crate::signin::{EXIT_GRACE, chrome_builder};
 
-/// The profile folder's name inside the output folder.
-pub const PROFILE_DIR: &str = ".w2t-index-profile";
+/// The private folder, inside the system temp folder, that holds the Chrome
+/// profiles of runs.
+const PROFILE_PARENT: &str = "w2t-index";
 /// The default time limit.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -86,13 +95,16 @@ fn index_error(reason: impl Into<String>, next: impl Into<String>) -> Error {
 /// time is up or Ctrl-C, writes the index, and removes the Chrome profile.
 /// `progress` gets one line when Chrome is open, for stderr.
 ///
-/// The profile folder (`<out>/.w2t-index-profile`) is made owner-only and
-/// removed on every path out: success, an error, the timeout and Ctrl-C.
+/// The profile folder (a fresh child of `<temp>/w2t-index`, owner-only) is
+/// removed on every path out: success, an error, the timeout, Ctrl-C, SIGTERM
+/// and SIGHUP. Leftovers of killed runs are removed first. If the profile
+/// cannot be removed the run fails and says where it is.
 ///
 /// # Errors
-/// [`Error::Index`] for a start URL that is not http(s), a profile folder
-/// that already holds files, or Chrome that cannot be started or driven;
-/// [`Error::Io`] if the index cannot be written.
+/// [`Error::Index`] for a start URL that is not http(s), an out folder that is
+/// a link, a profile parent that is not ours, a profile that cannot be
+/// removed, or Chrome that cannot be started or driven; [`Error::Io`] if the
+/// index cannot be written.
 pub async fn run(options: &Options, progress: impl Fn(&str)) -> Result<Summary> {
     run_with_user(options, progress, async |_: &Browser, _: &Page| {}).await
 }
@@ -123,11 +135,26 @@ where
     let mut origins = vec![start.origin];
     origins.extend(options.origins.iter().cloned());
 
-    let profile = options.out_dir.join(PROFILE_DIR);
-    let guard = ProfileGuard::create(&profile)?;
-    let result = record_into(options, origins, &profile, &progress, user).await;
-    guard.remove();
-    result
+    // Nothing is made, and Chrome is never opened, for an out folder that is
+    // a link.
+    super::refuse_symlink(&options.out_dir)?;
+    // Listening starts before Chrome does, so a signal can never find a
+    // profile with nobody to remove it.
+    let signals = Signals::register()?;
+    let (guard, swept) = ProfileGuard::create_in(&profile_parent())?;
+    if swept > 0 {
+        progress(&format!(
+            "Removed {swept} leftover Chrome profile{} from earlier runs.",
+            if swept == 1 { "" } else { "s" }
+        ));
+    }
+    let profile = guard.dir.clone();
+    let result = record_into(options, origins, &profile, &progress, signals, user).await;
+    match (guard.remove(), result) {
+        (Ok(()), result) => result,
+        (Err(e), Ok(_)) => Err(e),
+        (Err(_), Err(first)) => Err(first),
+    }
 }
 
 async fn record_into<U>(
@@ -135,6 +162,7 @@ async fn record_into<U>(
     origins: Vec<String>,
     profile: &Path,
     progress: &impl Fn(&str),
+    signals: Signals,
     user: U,
 ) -> Result<Summary>
 where
@@ -161,7 +189,7 @@ where
         Ok(page) => {
             progress("Chrome is open.");
             let (stopped, ()) = futures::future::join(
-                recorder.record(&browser, stop_signal(options.timeout)),
+                recorder.record(&browser, stop_signal(options.timeout, signals)),
                 user(&browser, &page),
             )
             .await;
@@ -186,84 +214,324 @@ where
     Ok(Summary::of(&index, counts, stopped))
 }
 
-/// Finishes with [`Stop::TimedOut`] after `limit` or [`Stop::Interrupted`] on
-/// Ctrl-C. If Ctrl-C cannot be listened for, only the time limit applies.
-async fn stop_signal(limit: Duration) -> Stop {
-    let time = Box::pin(tokio::time::sleep(limit));
-    let interrupt = Box::pin(async {
+/// The signals that stop a run early, registered up front.
+struct Signals {
+    #[cfg(unix)]
+    streams: Vec<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    /// Starts listening for Ctrl-C, SIGTERM and SIGHUP (on unix; elsewhere
+    /// Ctrl-C is listened for when recording starts).
+    fn register() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut streams = Vec::new();
+            for kind in [
+                SignalKind::interrupt(),
+                SignalKind::terminate(),
+                SignalKind::hangup(),
+            ] {
+                streams.push(signal(kind).map_err(|e| {
+                    index_error(
+                        format!("The run could not listen for Ctrl-C ({e})"),
+                        "Run w2t-index again.",
+                    )
+                })?);
+            }
+            Ok(Self { streams })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    /// Finishes when any of the signals arrives.
+    async fn arrived(self) {
+        #[cfg(unix)]
+        {
+            let waits = self
+                .streams
+                .into_iter()
+                .map(|mut s| Box::pin(async move { s.recv().await }));
+            let _ = futures::future::select_all(waits).await;
+        }
+        #[cfg(not(unix))]
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
-    });
+    }
+}
+
+/// Finishes with [`Stop::TimedOut`] after `limit` or [`Stop::Interrupted`] on
+/// Ctrl-C, SIGTERM or SIGHUP.
+async fn stop_signal(limit: Duration, signals: Signals) -> Stop {
+    let time = Box::pin(tokio::time::sleep(limit));
+    let interrupt = Box::pin(signals.arrived());
     match select(time, interrupt).await {
         Either::Left(_) => Stop::TimedOut,
         Either::Right(_) => Stop::Interrupted,
     }
 }
 
-/// The profile folder, removed when [`ProfileGuard::remove`] is called or, as
-/// a backstop, when the guard is dropped (a panic, an early return).
+/// The private folder that holds the profiles: `<temp>/w2t-index`.
+pub fn profile_parent() -> PathBuf {
+    std::env::temp_dir().join(PROFILE_PARENT)
+}
+
+/// One run's profile folder, removed when [`ProfileGuard::remove`] is called
+/// or, as a backstop, when the guard is dropped (a panic, an early return).
+/// While it lives it holds a lock on `<name>.lock` beside the folder, so a
+/// run that starts meanwhile can tell it from a leftover.
 struct ProfileGuard {
     dir: PathBuf,
+    lock_path: PathBuf,
+    /// Held for its lock; the lock goes when the file is closed.
+    _lock: File,
     removed: bool,
 }
 
+/// How a profile child is named: `p-` and 16 lowercase hex digits.
+fn is_child_name(name: &str) -> bool {
+    name.strip_prefix("p-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// 64 random bits, from the operating system's seed for the standard hasher.
+fn random_u64(extra: u64) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::hash::RandomState::new().build_hasher();
+    h.write_u64(extra);
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
 impl ProfileGuard {
-    /// Creates the folder owner-only. Refuses a folder that already holds
-    /// anything: it could be a real Chrome profile.
-    fn create(dir: &Path) -> Result<Self> {
-        let io = |source| Error::Io {
-            path: dir.to_path_buf(),
-            source,
+    /// Makes sure `parent` is a private folder of ours, removes the leftover
+    /// children of runs that are gone (returning how many), and makes a fresh
+    /// child with `create_dir`, which fails if the name is taken.
+    fn create_in(parent: &Path) -> Result<(Self, usize)> {
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| Error::Io { path, source }
         };
-        match std::fs::read_dir(dir) {
-            Ok(mut entries) => {
-                if entries.next().is_some() {
-                    return Err(index_error(
-                        format!("{} already exists and is not empty", dir.display()),
-                        format!(
-                            "Move or delete {} (a leftover from an earlier run), then run w2t-index again.",
-                            dir.display()
-                        ),
+        ensure_private_parent(parent)?;
+        let swept = sweep(parent);
+        let mut last = None;
+        for attempt in 0..8u64 {
+            let name = format!("p-{:016x}", random_u64(attempt));
+            let dir = parent.join(&name);
+            let lock_path = parent.join(format!("{name}.lock"));
+            // The lock comes first, so a run that sweeps never sees a child
+            // without its lock held.
+            let lock = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(&lock_path)(e)),
+            };
+            if let Err(e) = lock.try_lock() {
+                let _ = std::fs::remove_file(&lock_path);
+                last = Some(std::io::Error::other(e.to_string()));
+                continue;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&dir) {
+                Ok(()) => {
+                    return Ok((
+                        Self {
+                            dir,
+                            lock_path,
+                            _lock: lock,
+                            removed: false,
+                        },
+                        swept,
                     ));
                 }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&lock_path);
+                    last = Some(e);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io(e)),
         }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(io)?;
-        #[cfg(unix)]
-        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .map_err(io)?;
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            removed: false,
-        })
+        Err(io(parent)(last.unwrap_or_else(|| {
+            std::io::Error::other("could not make a fresh profile folder")
+        })))
     }
 
     /// Removes the folder. Chrome may still be writing for a moment after it
     /// exits, so a failure is tried again.
-    fn remove(mut self) {
+    ///
+    /// # Errors
+    /// [`Error::Index`] naming the folder if it could not be removed: it
+    /// holds a live sign-in. A loud line goes to stderr as well.
+    fn remove(mut self) -> Result<()> {
         self.removed = true;
-        for _ in 0..5 {
-            if !self.dir.exists() || std::fs::remove_dir_all(&self.dir).is_ok() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        let outcome = remove_tree(&self.dir);
+        if outcome.is_ok() {
+            let _ = std::fs::remove_file(&self.lock_path);
         }
+        outcome.map_err(|_| leftover_error(&self.dir))
     }
 }
 
 impl Drop for ProfileGuard {
     fn drop(&mut self) {
-        if !self.removed {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        if self.removed {
+            return;
+        }
+        match remove_tree(&self.dir) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+            // The loud line is printed; nothing can be returned from a drop.
+            Err(_) => drop(leftover_error(&self.dir)),
         }
     }
+}
+
+/// Removes a folder, trying again for a second for a Chrome that is still
+/// writing.
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    let mut last = Ok(());
+    for _ in 0..5 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => last = Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    last
+}
+
+/// Prints the loud line for a profile that could not be removed and returns
+/// it as an error.
+fn leftover_error(dir: &Path) -> Error {
+    eprintln!(
+        "WARNING: the Chrome profile {} could not be removed and holds a live sign-in. \
+         Delete that folder now.",
+        dir.display()
+    );
+    index_error(
+        format!(
+            "The Chrome profile {} could not be removed. It holds a live sign-in",
+            dir.display()
+        ),
+        format!("Delete {} now, then run w2t-index again.", dir.display()),
+    )
+}
+
+/// `parent` must be a real folder (not a link) that we own, with mode 0700.
+/// It is made if missing; a loose mode on one of ours is tightened.
+fn ensure_private_parent(parent: &Path) -> Result<()> {
+    let io = |source| Error::Io {
+        path: parent.to_path_buf(),
+        source,
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(parent) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io(e)),
+    }
+    let meta = std::fs::symlink_metadata(parent).map_err(io)?;
+    if !meta.is_dir() {
+        return Err(index_error(
+            format!("{} is a link or not a folder", parent.display()),
+            format!(
+                "Delete {} (it was not made by w2t-index) and run w2t-index again.",
+                parent.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != own_uid(parent)? {
+            return Err(index_error(
+                format!("{} belongs to another user", parent.display()),
+                "Set TMPDIR to a folder of your own and run w2t-index again.",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Our user id, read from a file we make and remove next to `parent`.
+#[cfg(unix)]
+fn own_uid(parent: &Path) -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let probe_dir = parent.parent().unwrap_or(parent);
+    let probe = probe_dir.join(format!(".w2t-probe-{:016x}", random_u64(99)));
+    let io = |source| Error::Io {
+        path: probe.clone(),
+        source,
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(io)?;
+    let uid = file.metadata().map(|m| m.uid());
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    uid.map_err(io)
+}
+
+/// Removes the children of `parent` whose run is gone (their lock can be
+/// taken, or has no lock file), and lock files with no folder. Returns how
+/// many profile folders were removed. Anything not named like ours is left
+/// alone, and a folder that cannot be removed is reported on stderr.
+fn sweep(parent: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = name.strip_suffix(".lock").unwrap_or(&name);
+        if !is_child_name(child) {
+            continue;
+        }
+        let is_lock = name.ends_with(".lock");
+        let dir = parent.join(child);
+        let lock_path = parent.join(format!("{child}.lock"));
+        // A folder is handled once, through its own entry.
+        if is_lock && dir.exists() {
+            continue;
+        }
+        if !is_lock && !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // Live: its run holds the lock.
+        let held = match File::options().write(true).open(&lock_path) {
+            Ok(f) => f.try_lock().is_err().then_some(f),
+            Err(_) => None,
+        };
+        if held.is_some() {
+            continue;
+        }
+        if !is_lock {
+            if remove_tree(&dir).is_err() {
+                leftover_error(&dir);
+                continue;
+            }
+            removed += 1;
+        }
+        let _ = std::fs::remove_file(&lock_path);
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -282,52 +550,163 @@ mod tests {
         dir
     }
 
+    fn children(parent: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn the_profile_is_owner_only_and_removed() {
+    fn the_profile_is_a_private_random_child_and_removed() {
         let root = temp("guard");
-        let profile = root.join(PROFILE_DIR);
-        let guard = ProfileGuard::create(&profile).unwrap();
+        let parent = root.join(PROFILE_PARENT);
+        let (guard, swept) = ProfileGuard::create_in(&parent).unwrap();
+        assert_eq!(swept, 0);
+        let profile = guard.dir.clone();
+        assert_eq!(profile.parent(), Some(parent.as_path()));
+        assert!(is_child_name(
+            &profile.file_name().unwrap().to_string_lossy()
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&profile).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
+            for dir in [&parent, &profile] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            }
         }
         std::fs::write(profile.join("Cookies"), "x").unwrap();
-        guard.remove();
+        guard.remove().unwrap();
         assert!(!profile.exists());
+        assert!(children(&parent).is_empty(), "{:?}", children(&parent));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_runs_get_different_profiles() {
+        let root = temp("two");
+        let parent = root.join(PROFILE_PARENT);
+        let (a, _) = ProfileGuard::create_in(&parent).unwrap();
+        let (b, _) = ProfileGuard::create_in(&parent).unwrap();
+        assert_ne!(a.dir, b.dir);
+        // The second run did not sweep the first one's live profile.
+        assert!(a.dir.exists() && b.dir.exists());
+        a.remove().unwrap();
+        b.remove().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn a_dropped_guard_removes_the_profile() {
         let root = temp("drop");
-        let profile = root.join(PROFILE_DIR);
-        drop(ProfileGuard::create(&profile).unwrap());
-        assert!(!profile.exists());
+        let parent = root.join(PROFILE_PARENT);
+        let (guard, _) = ProfileGuard::create_in(&parent).unwrap();
+        std::fs::write(guard.dir.join("Cookies"), "x").unwrap();
+        drop(guard);
+        assert!(children(&parent).is_empty(), "{:?}", children(&parent));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn a_profile_folder_with_files_is_refused_and_kept() {
-        let root = temp("busy");
-        let profile = root.join(PROFILE_DIR);
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(profile.join("Preferences"), "x").unwrap();
-        let err = ProfileGuard::create(&profile).err().unwrap();
-        assert_eq!(err.class(), "index");
-        assert!(err.to_string().contains("not empty"));
-        assert!(profile.join("Preferences").exists());
+    fn stale_profiles_of_killed_runs_are_swept_at_start() {
+        let root = temp("stale");
+        let parent = root.join(PROFILE_PARENT);
+        ensure_private_parent(&parent).unwrap();
+        // Two leftovers (one with a lock file nobody holds), a folder and a
+        // file that are not ours, and a lock with no folder.
+        for name in ["p-00000000000000aa", "p-00000000000000bb"] {
+            std::fs::create_dir(parent.join(name)).unwrap();
+            std::fs::write(parent.join(name).join("Cookies"), "live session").unwrap();
+        }
+        std::fs::write(parent.join("p-00000000000000bb.lock"), "").unwrap();
+        std::fs::write(parent.join("p-00000000000000cc.lock"), "").unwrap();
+        std::fs::create_dir(parent.join("other-folder")).unwrap();
+        std::fs::write(parent.join("notes.txt"), "mine").unwrap();
+        std::fs::create_dir(parent.join("p-short")).unwrap();
+
+        let (guard, swept) = ProfileGuard::create_in(&parent).unwrap();
+        assert_eq!(swept, 2);
+        let mut names = children(&parent);
+        let own = guard
+            .dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        names.retain(|n| *n != own && *n != format!("{own}.lock"));
+        assert_eq!(names, vec!["notes.txt", "other-folder", "p-short"]);
+        guard.remove().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn an_empty_profile_folder_is_reused() {
-        let root = temp("empty");
-        let profile = root.join(PROFILE_DIR);
-        std::fs::create_dir_all(&profile).unwrap();
-        ProfileGuard::create(&profile).unwrap().remove();
-        assert!(!profile.exists());
+    fn a_symlinked_or_foreign_parent_is_refused() {
+        let root = temp("parent");
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let parent = root.join(PROFILE_PARENT);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &parent).unwrap();
+            let err = ProfileGuard::create_in(&parent).err().unwrap();
+            assert_eq!(err.class(), "index");
+            assert!(children(&real).is_empty(), "nothing was made through it");
+            std::fs::remove_file(&parent).unwrap();
+        }
+        // A file where the folder should be.
+        std::fs::write(&parent, "x").unwrap();
+        assert_eq!(
+            ProfileGuard::create_in(&parent).err().unwrap().class(),
+            "index"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_parent_of_ours_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("loose");
+        let parent = root.join(PROFILE_PARENT);
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_parent(&parent).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_removed_is_an_error_naming_it() {
+        let root = temp("stuck");
+        let parent = root.join(PROFILE_PARENT);
+        let (guard, _) = ProfileGuard::create_in(&parent).unwrap();
+        let dir = guard.dir.clone();
+        // Taking away the parent's write permission stops the removal.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+            // Running as root ignores the mode: then there is nothing to test.
+            if std::fs::File::create(parent.join("probe")).is_ok() {
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+                guard.remove().unwrap();
+                std::fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+            let err = guard.remove().unwrap_err();
+            assert_eq!(err.class(), "index");
+            let text = err.to_string();
+            assert!(
+                text.contains(&dir.display().to_string()) && text.contains("live sign-in"),
+                "{text}"
+            );
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -347,5 +726,42 @@ mod tests {
         }
         assert!(!out.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_out_folder_is_refused_before_chrome_starts() {
+        let root = temp("link");
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let out = root.join("out");
+        std::os::unix::fs::symlink(&real, &out).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(run(&Options::new("http://127.0.0.1:9/", &out), |_| {}))
+            .unwrap_err();
+        assert_eq!(err.class(), "index");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(children(&real).is_empty(), "nothing was written through it");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_can_be_registered_before_chrome_starts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let signals = Signals::register().unwrap();
+            assert_eq!(signals.streams.len(), 3);
+            // The time limit still wins when no signal comes.
+            let stop = stop_signal(Duration::from_millis(10), signals).await;
+            assert_eq!(stop, Stop::TimedOut);
+        });
     }
 }
