@@ -27,16 +27,10 @@ pub const COOKIE_NAME: &str = "demo_sid";
 /// The MCP tools the server offers, all read-only. `mcp install` lists them.
 pub const READ_TOOLS: [&str; 4] = ["notes", "note", "auth_status", "usage"];
 
-/// The build. A real tool has a `build.rs` that stamps the commit and uses
-/// `w2t_kit::build_info!()`; the kit has none, so this one has no commit and
-/// `--version` shows only the version.
-pub static BUILD: BuildInfo = BuildInfo {
-    version: env!("CARGO_PKG_VERSION"),
-    commit: "",
-    commit_date: "",
-    source_dir: env!("CARGO_MANIFEST_DIR"),
-    dirty: false,
-};
+/// The build. This crate has no `build.rs`, so the commit is empty and
+/// `--version` shows only the version; a real tool's `build.rs` calls
+/// `w2t_kit::build::stamp()` to fill it in.
+pub static BUILD: BuildInfo = w2t_kit::build_info!();
 
 /// What a real tool's UPDATE.md says, built in as the steps `update` shows.
 pub const UPDATE_STEPS: &str =

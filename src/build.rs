@@ -133,9 +133,25 @@ impl BuildInfo {
     }
 }
 
+/// `value`, or an empty string when it is `None`. [`build_info!`] uses it
+/// for `W2T_*` values that were never stamped. A `const fn` with a `match`,
+/// because `Option::unwrap_or` is not usable in a `static`.
+#[doc(hidden)]
+#[must_use]
+pub const fn or_empty(value: Option<&'static str>) -> &'static str {
+    match value {
+        Some(v) => v,
+        None => "",
+    }
+}
+
 /// Builds a [`BuildInfo`] for the calling crate, from its own
 /// `CARGO_PKG_VERSION` and the `W2T_*` values its `build.rs` set with
 /// [`stamp`]. Use it in the tool crate:
+///
+/// A value `stamp` never set (no `build.rs`) is empty, so the macro still
+/// compiles and `--version` shows just the version. It works in a `static`
+/// or `const`.
 ///
 /// ```ignore
 /// static BUILD: w2t_kit::build::BuildInfo = w2t_kit::build_info!();
@@ -147,10 +163,10 @@ macro_rules! build_info {
     () => {
         $crate::build::BuildInfo {
             version: env!("CARGO_PKG_VERSION"),
-            commit: env!("W2T_COMMIT"),
-            commit_date: env!("W2T_COMMIT_DATE"),
-            source_dir: env!("W2T_SOURCE_DIR"),
-            dirty: !env!("W2T_DIRTY").is_empty(),
+            commit: $crate::build::or_empty(option_env!("W2T_COMMIT")),
+            commit_date: $crate::build::or_empty(option_env!("W2T_COMMIT_DATE")),
+            source_dir: $crate::build::or_empty(option_env!("W2T_SOURCE_DIR")),
+            dirty: !$crate::build::or_empty(option_env!("W2T_DIRTY")).is_empty(),
         }
     };
 }
@@ -185,6 +201,19 @@ mod tests {
     #[test]
     fn version_line_without_commit_is_the_version() {
         assert_eq!(info("", true).version_line(), "0.1.0");
+    }
+
+    #[test]
+    fn or_empty_is_const_and_empty_for_unset() {
+        const UNSET: &str = or_empty(None);
+        const SET: &str = or_empty(Some("x"));
+        assert_eq!((UNSET, SET), ("", "x"));
+        // No W2T_* values are set when this crate's own tests compile, so
+        // the macro, in a static, gives the version alone.
+        static OWN: BuildInfo = crate::build_info!();
+        assert_eq!(OWN.commit, "");
+        assert!(!OWN.dirty);
+        assert_eq!(OWN.version_line(), env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
