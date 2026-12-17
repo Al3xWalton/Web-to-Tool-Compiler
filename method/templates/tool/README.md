@@ -1,8 +1,7 @@
 # __name__
 
-<!-- FILL: every FILL in this file is for the agent. Follow the founder's README template
-(Documentation/Git.md and the wiki's founder-readme-template); delete these comments when done.
-Never write "unofficial" in public text. -->
+<!-- FILL: every FILL in this file is for the agent. Follow method/handover.md in w2t's Codebase;
+delete these comments when done. Never write "unofficial" in public text. -->
 
 A command-line tool and MCP server for __App__. `__name__` reads
 FILL: a concrete list of what the tool reads, from the app.

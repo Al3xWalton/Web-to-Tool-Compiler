@@ -1,0 +1,55 @@
+# Testing, then running for real
+
+Do this after [build.md](build.md). First the tests, which touch no real account. Then the real run, which does.
+
+## 1. Unit tests with fixtures
+
+- **Record fixtures from the investigation,** one per read, in `crates/<name>-api/tests/fixtures/`. Copy the shape of the real answer, then replace every real name, id, email, number and token with invented values. Never commit live account data. Keep the unscrubbed original in `evidence/`, outside git.
+- **Serve them from a local fake app.** The template's `client.rs` has an `app(status, body)` helper that answers one request on `127.0.0.1`. Pass it `include_str!("../tests/fixtures/<file>.json")`.
+- **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 and 403 give `session_expired`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
+- **Test the untrusted text.** Add a fixture whose text reads like an instruction, as note 2 does in `../tests/support/fake_app.rs`, and check the result is marked `untrusted_text: true`.
+- **Test the sign-in spec** as `login.rs` does: the start URL, the checks and the capture. The real Chrome window is not tested here.
+
+## 2. Server tests
+
+- The template's `crates/<name>-mcp/tests/startup.rs` checks two things. With no session the server exits before the handshake: empty stdout, `<name> auth login` on stderr. With a seeded session it serves exactly `READ_TOOLS`, each with `read_only_annotations()` and an output schema, and the guide as instructions. Keep both passing.
+- Add a test that calls each tool through a real MCP client, against a fake app, as `../tests/e2e.rs` does for `demo`. Copy `../tests/support/fake_app.rs` and change its routes. Cover one good call, one bad input and one lapsed session per tool.
+- Add the same for the CLI: run each command with `--json` and check the output, as the `cli_*` tests in `../tests/e2e.rs` do.
+
+## 3. The test store
+
+A debug build keeps the session in 0600 files in an owner-only folder instead of the Keychain when `W2T_TEST_STORE_DIR` is set. Release builds, which `make install` makes, do not contain it.
+
+- Seed it in a test with `SessionStore::test_store(TOOL, &dir)`, and give the child process the variable with `Command::env`, as `startup.rs` does. `dir` must exist with mode 0700.
+- Use it in tests only. Never `export` it, put it in a shell profile, the Makefile or a script, and never set it for a real run. Seed only invented cookies.
+
+## 4. Run each command for real
+
+This uses the user's real account and Keychain. Ask first, and say what you will run.
+
+1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks. Check `<name> --version` shows a commit.
+2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it fails, report the error text and its `next`, once.
+3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say who is signed in and when the session ends.
+4. **Run every read once** with `--json`, using inputs from a list call. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+5. **Check each result:**
+   - the fields match the app. Ask the user to compare one item with what the app shows them;
+   - third-party text results carry `untrusted_text: true`;
+   - no cookie, token or session appears in any output;
+   - the command ends in about 20 seconds or less.
+6. **Treat the output as account data.** Keep it out of git and out of fixtures. Do not log the user out; if you need to test a lapsed session, ask first.
+
+## 5. Call each MCP tool once
+
+Calling the tools from Claude Code or Codex needs the user's yes to run the server.
+
+- **Claude Code, without registering:** write a file outside git, for example `evidence/mcp.json`, that holds only a path:
+  ```json
+  {"mcpServers": {"<name>": {"command": "<absolute path to <name>-mcp>", "args": []}}}
+  ```
+  Ask the user to start a session with `claude --strict-mcp-config --mcp-config evidence/mcp.json` and say: "Call every tool of the `<name>` server once and show me the results." `--mcp-config` loads the server for that session only and writes no config. Claude Code asks the user before each tool call; that is their yes. macOS may ask to allow `<name>-mcp` Keychain access.
+- **Codex, and Claude Code if the flag fails:** `<name> mcp install --client codex` (or `claude`) prints the registration. It is the user's call to run it. If they decline, report these tools as not run.
+- **What to check:** `tools/list` shows exactly `READ_TOOLS`; `auth_status` says signed in; `usage` returns the guide; every read returns structured results; third-party text is marked `untrusted_text: true`; a bad input returns an error with `next`; with the session removed the server exits with `<name> auth login` on stderr (the tests cover this, and do not run it against the user's real session).
+
+## 6. Report what was and was not run
+
+For the final report ([handover.md](handover.md)), list every CLI command and MCP tool with one of: run for real and what you checked; covered by tests only; not run, and why. Do not write "works" for anything in the last two groups. Also list the paths not exercised: Codex, Linux, an expired session, writes.

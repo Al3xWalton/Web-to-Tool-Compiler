@@ -3,3 +3,6 @@ target/
 .env*
 !.env.example
 *.log
+evidence/
+CLAUDE.md
+.claude/
