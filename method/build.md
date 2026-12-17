@@ -20,14 +20,15 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
      - the MCP `auth_status` description: "Report whether a <name> session is saved and when it expires. Call first in a long job.";
      - the guide's `auth_status` line: "whether a sign-in is saved, and when it runs out. Call it first in a long job.";
      - `startup.rs`: seed `None` in `seed`, and the last assertion (the instructions have no "Signed in as" line).
-   - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. No error, log line or test output holds a cookie value.
+   - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. Reads take an `Auth` (`session.auth()`): the cookies, or a bearer token. No error, log line or test output holds a cookie value.
    - `Client` sends `User-Agent: <name>/<version>` and `Accept: application/json` on every request; without a User-Agent some apps' edges answer 403. `Client::get` maps failures to `w2t_kit::error::Error`: 401 and any 3xx redirect (none is followed) are `SessionExpired`; **403 is `Refused` (class `refused`), not an expired session**, with a reason built from facts only (status, content type, `server`, a short error word or the page title); a 404 on an id is `Input`, anything else is `Http`, a changed shape is `Decode`. On 429 or 503 it waits (`Retry-After`, at most 30 s, else 2 s then 4 s) and tries up to 3 times, then says the app is busy. Change it only where the app does something else.
-   - **HTML reads:** `Client::get_html(path, cookies)` is `get` for a page: it sends `Accept: text/html` and returns the body as a `String` (at most 5 MB), with the same User-Agent, status mapping and retry. See "HTML reads" below.
-   - **Lists:** `get` reads one JSON value; `get_list` reads a list the app pages with `Link: rel="next"`, following only same-origin links. At 50 pages it fails loudly (`Http`: narrow the request) rather than cutting the list short.
+   - **HTML reads:** `Client::get_html(path, auth)` is `get` for a page: it sends `Accept: text/html` and returns the body as a `String` (at most 5 MB), with the same User-Agent, status mapping and retry. See "HTML reads" below.
+   - **Lists:** `get` reads one JSON value; `get_list` follows `Link: rel="next"` on the same origin only, and fails loudly at 50 pages (`Http`: narrow the request).
 2. **The sign-in spec** (`login.rs`, function `sign_in`). Fill in the sign-in page, the paths that mean "still signing in", and the selector from the index's candidates ([investigate.md](investigate.md) step 2) that exists only once signed in. The one check is `page_past_sign_in`: the page is on the app's host, off those paths, and the selector matches. No cookie names are needed: the kit copies every cookie Chrome would send to `Capture.cookie_urls`.
    - **`cookie_urls`:** the app's base URL, plus any other origin the index showed the reads use, so the URLs cover only the tool's own cookies. Everything sent to them is captured, then deleted from the profile.
    - **`storage`:** only local or session storage keys (`StorageKey::local` or `StorageKey::session`) the reads use.
    - The unit test in `login.rs` checks the spec. See `../examples/demo_shared/login.rs`.
+   - **Token apps** (the index shows a header's value from storage `…-accesstoken-…`; [investigate.md](investigate.md)) take the bearer path below instead of cookies.
 3. **The reads, each with fixture tests.** One `Client` method per read, calling `get`. See `notes` and `note` in `../examples/demo_shared/api.rs`. Test them as [test.md](test.md) says.
    - A read whose row says "shape from the real run" ([operations.md](operations.md)) has no types yet. Build it returning the raw JSON (`serde_json::Value`), marked `// FILL: shape from the real run`, and give it its types at the real run ([test.md](test.md) step 4). Until then it is not finished, and the gate alone does not show that.
 4. **The CLI commands** (`crates/<name>-cli/src/main.rs`) and **the MCP tools** (`crates/<name>-mcp/src/main.rs`). One of each per read, with the names from [operations.md](operations.md). Update `guide.md`.
@@ -38,6 +39,18 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry, pass the session's expiry or make the no-who-am-I changes above. The template is for a tool with no remote: `UPDATE.md`, `UPDATE_STEPS` and the guide's `update` line already say so ([handover.md](handover.md) has the form for a remote).
 
 **What the index cannot show:** response headers (paging links), body prefixes, value formats such as dates and id kinds, and header values. Confirm each in the real run ([test.md](test.md)). The template client already follows paging links and sends a User-Agent.
+
+### Token apps
+
+The template's `token.rs` (always compiled and tested) and the bearer path of `Client` do the work. A cookie app never calls them and leaves the `TOKEN APP` comments alone (they are not `FILL`s). A token app resolves each one (`grep -rn "TOKEN APP" crates`):
+- **`login.rs`:** use the commented alternative. `SignedIn::storage_match` on the access entry (no selector), and `Capture.storage_matches` for the access and refresh entries, from the index's "Browser storage" keys (`StorageMatch::session` or `local`, with the key's fixed parts, such as `-accesstoken-`).
+- **`session_from_capture`** (`lib.rs`): the commented `TokenLayout` (the two matches, the `secret` and expiry field names from the storage layouts, `refresh_lifetime_secs` if the entry has no end) and `Session::with_token`. A name from an account entry: `storage_field`.
+- **`refresh_spec`** (`lib.rs`): the settings URL, the dotted paths of the authority and the client id (the index's value sources), the scope, and the app's origin for `Origin`. Never type a client id or an authority in code. The token endpoint is the authority plus the path the sign-in POSTed to.
+- **`Client::new`:** a `SettingHeader` for each header whose source is JSON (`x-gateway-key`). Read once, at run time, from the settings.
+- **The API's origin.** If it is not the app's, pass it to `Client::new` (the CLI and server both build the client from `base_url()`; add an `API_URL` constant and use it there). `cookie_urls` is not needed.
+- **Reads are unchanged:** they take `session.auth()`. The CLI and server load the session with `load_session`, which renews the access token when under 5 minutes remain and **saves the session back**: a rotated refresh token is the only valid one. Both hold the session lock for the whole call.
+- **`auth status`** shows `expires_at`, which a token session sets to when renewal ends (`refresh_expires_at`). When it is unknown, it says so.
+- **Never log, print or put a token in an error, a fixture or a test name.** `TokenSession` and `Auth` hide theirs in `Debug`; keep it that way.
 
 ## 3. Patterns every tool follows
 
@@ -57,7 +70,7 @@ Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `u
 - **`check_start`.** `main` in the server calls `check_start(&store, TOOL, false)` before serving, so with no session it exits before the handshake with the login instruction. Pass `true` only if the tool keeps a saved copy to answer from, and then every result says it is stale. The server never signs in and makes no network call before the handshake.
 - **The expiry.** `auth status` gets `session.expires_at` (`cli::auth_status(&mut out, json, TOOL, &store, expires_at)`). `../examples/demo.rs` passes `None`; a real tool does not.
 - **The version.** `crates/<name>-cli/build.rs` and `crates/<name>-mcp/build.rs` call `w2t_kit::build::stamp()`, and `w2t_kit::build_info!()` gives `--version` the commit.
-- **Fast start.** No network call before the MCP handshake. Each read answers well inside 30 seconds; the client timeout is 20.
+- **Fast start.** No network call before the MCP handshake; the client timeout is 20 s.
 
 ## 4. The gate
 
@@ -77,5 +90,5 @@ Commit only when the user wants commits in this folder. The commit rules are the
 - Then a blank line, a clarification line under 50 characters, a blank line, at most 4 detail lines under 250 characters in total, a blank line, and one `+`, `?` or `-` bullet per change. No footer.
 - One purpose per commit. A `Cargo.lock` change is its own `build(...)` commit.
 - No `Co-Authored-By` and no AI credit, in messages or code. Commit as the repo's configured author.
-- Stage files by name: `git add <file>`, never `git add -A`. Check `git status --short`, then `git diff --cached --name-only`. Nothing from `target/`, `evidence/`, `.claude/` or `CLAUDE.md` may appear, and no screenshot or real response.
+- Stage files by name: `git add <file>`. Only the first scaffold commit ([README.md](README.md) step 1) may use `git add -A`. Check `git status --short`, then `git diff --cached --name-only`. Nothing from `target/`, `evidence/`, `.claude/` or `CLAUDE.md` may appear, and no screenshot or real response.
 - Never rewrite history, `git reset --hard`, or revert the user's changes.

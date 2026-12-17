@@ -5,10 +5,11 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 ## 1. Unit tests with fixtures
 
 - **Record fixtures from the investigation,** one per read, in `crates/<name>-api/tests/fixtures/`. Copy the shape of the real answer, then replace every real name, id, email, number and token with invented values. Never commit live account data. Keep the unscrubbed original in `evidence/`, outside git.
-- **Serve them from a local fake app.** The template's `client.rs` has an `app(status, body)` helper that answers one request on `127.0.0.1`. Pass it `include_str!("../tests/fixtures/<file>.json")`.
+- **Serve them from a local fake app.** The template's `test_support.rs` has an `app(answer)` helper that serves raw replies on `127.0.0.1`, with `json(..)` and `reply(..)` to build them. Pass `json` an `include_str!("../tests/fixtures/<file>.json")`.
 - **An HTML read's fixture** is a small `.html` file written from the layout (the selectors, header and row labels, cell kinds) with made-up values, never a saved page. Add one with its table missing, and one with a cell that does not parse: both must give `decode`.
 - **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 gives `session_expired` and 403 gives `refused`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
 - **Test the untrusted text.** Add a fixture whose text reads like an instruction, as note 2 does in `../tests/support/fake_app.rs`, and check the result is marked `untrusted_text: true`.
+- **A token app also tests** (the template has each; keep them passing, and adapt to the app): a renewal sends the grant and keeps the new tokens; a rotated refresh token is kept, and the old one stays when none comes; `invalid_grant` is `session_expired`; no token or key appears in an error or in `Debug`; `needs_refresh` at 5 minutes; a plain-http token endpoint is refused; a bearer read sends `Authorization` and the settings header, and no cookie; the session is read from captured storage through the app's `TokenLayout`.
 - **Test the sign-in spec** as `login.rs` does: the start URL, the checks and the capture. The real Chrome window is not tested here.
 
 ## 2. Server tests
@@ -36,12 +37,13 @@ This uses the user's real account and Keychain. Ask first, and say what you will
 
 1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks, and macOS may ask again after each `make install`. A read that hangs with no output is usually that dialog waiting: ask the user to answer it (Always Allow), and do not retry in a loop. Check `<name> --version` shows a commit.
 2. **The user signs in.** You may run `<name> auth login` yourself, after telling the user a Chrome window is about to open and they should sign in there. It waits up to 5 minutes (`--timeout <seconds>`). You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 2) before a second try. Otherwise report the error text and its `next`, once.
-3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
+3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies). For a token app it shows when renewal ends.
 4. **Run every read once** with `--json`, using inputs from a list call, and see only counts:
    ```
    <name> --json <read> 2>/dev/null | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print({k: len(v) if isinstance(v, list) else type(v).__name__ for k, v in d.items()})'
    ```
    For a failure print only `class` and `reason` (`d.get("class"), d.get("reason")`). Never print a read's output, never redirect stderr into what you read (`2>&1`), and never add debug output that prints a page or a response. Report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+   - **Token app, renewal:** a read made more than an hour after sign-in proves the access token was renewed and saved. Do not wait for it unless the user agrees; if the run cannot wait, report renewal as "covered by tests only" and say so.
 5. **Check each result:**
    - an HTML read is confirmed by counts only: rows, columns, and how many cells parsed or failed. Never print the values;
    - the fields match the app. Ask the user to compare one item with what the app shows them;
