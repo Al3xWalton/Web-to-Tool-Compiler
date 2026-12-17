@@ -7,8 +7,18 @@ Do this after [test.md](test.md). The template already holds README.md, SETUP.md
 - Plain, concrete and short. Bold only for the lead-in of a key bullet. No badges, emojis, tables of contents or marketing.
 - Backticks for every command, file and example question.
 - Never write "unofficial". Say what the tool does. Keep "Not affiliated with or endorsed by …" and "Use at your own risk".
-- Write only commands and steps the tool has. Do not invent a URL: if the user has no repo yet, ask what to put in place of `FILL-github-user`, and leave nothing invented.
+- Write only commands and steps the tool has. Do not invent a URL. For `FILL-github-user`, see [No repository yet](#no-repository-yet).
 - Delete every `<!-- FILL ... -->` comment. At the end, `grep -rn FILL .` and `grep -rni unofficial .` print nothing.
+
+## No repository yet
+
+The founder's tools stay local until they say otherwise, so there may be no GitHub URL. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
+- **README.md:** the two "with an agent" blocks say "by following `SETUP.md` in `<absolute path of the tool's folder>`" and "`UPDATE.md` in" the same folder. The first install step is `cd <that path>`, not `git clone`.
+- **SETUP.md:** step 3 says "The code is in `<that path>`; use it", and the last line points at `UPDATE.md` there. The later `~/<name>` paths become that path.
+- **UPDATE.md:** `update` compares with `origin/main`, so without a remote it cannot report a newer build. Say so in Notes and Limits, and in step 1 replace the `origin` URL check with "the folder you were given, on branch `main`". Drop the GitHub SETUP link.
+- Add the remote later and these lines change to the GitHub form.
+
+Either way, `grep -rn FILL .` prints nothing.
 
 ## README.md
 

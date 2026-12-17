@@ -6,7 +6,7 @@ Follow these pages to build a dedicated Rust CLI and MCP server for one app the 
 
 - `<name>`, a CLI, and `<name>-mcp`, an MCP server with the same tools.
 - Read-only. A write exists only if the user asks for that exact operation.
-- The family shape: `auth login|status|logout`, `update [--apply]`, `mcp install --client`, `--json`, `--version`.
+- The family shape: `auth login|status|logout`, `update [--apply]`, `usage`, `mcp install --client`, `--json`, `--version`; on the server, `auth_status`, `update` and `usage`.
 - A Makefile with `setup-signing` and `install`, plus a README, SETUP.md and UPDATE.md.
 - Its own folder, never inside w2t's `Codebase/`: `crates/<name>-api`, `crates/<name>-cli`, `crates/<name>-mcp`.
 
@@ -14,7 +14,17 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
 
 ## The steps
 
-1. **Name the app** and its kind (website, desktop app, command-line tool). Ask the user for the tool's name.
+1. **Name the app, the tool and its folder,** and say the app's kind (website, desktop app, command-line tool). Agree the name and the folder with the user, then scaffold from w2t's `Codebase/`:
+   ```
+   method/new-tool.sh <target-dir> <name> "<App>" <base-url> ["<owner>"]
+   ```
+   - `<target-dir>` must not exist, and must not be inside `Codebase/`.
+   - `<name>` is the tool's name, which the user chose: `^[a-z][a-z0-9-]*$`.
+   - `"<App>"` is the app's display name. `<base-url>` starts with `http://` or `https://`.
+   - `"<owner>"` is the author. It defaults to `git config user.name`.
+   - No value may contain `"`, `\` or `|`.
+
+   It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Check `git config user.name` and `user.email` are the user's. Evidence goes in `<tool>/evidence/`, which the template's `.gitignore` covers.
 2. **Investigate statically with REA.** [investigate.md](investigate.md).
 3. **Observe a signed-in session.** [investigate.md](investigate.md).
 4. **Choose the operations.** [operations.md](operations.md).
@@ -40,7 +50,7 @@ These apply on every page.
 Ask, and wait for the answer, before:
 - choosing the tool's name;
 - `make setup-signing`, `make install`, and registering the MCP server (`mcp install --client …` only prints the registration, but running what it prints is theirs);
-- creating a repo or pushing anywhere;
+- adding a remote, creating a repo or pushing anywhere (the local `git init` is the script's);
 - anything that reads, adds or changes an item in their Keychain.
 
 You may run `cargo` and `git` in the tool's folder, and `method/new-tool.sh`.

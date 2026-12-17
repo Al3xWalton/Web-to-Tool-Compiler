@@ -2,7 +2,8 @@
 
 <!-- FILL: adapt from the founder's UPDATE.md only if something
 below does not fit this tool, and delete these comments when done. The repository URL
-below is FILL-github-user until the tool has a GitHub repository. -->
+below is FILL-github-user until the tool has a GitHub repository; with none, see
+method/handover.md, "No repository yet". -->
 
 You are updating an installed **__name__** (`__name__` and `__name__-mcp`) to
 the newest version. Follow these steps in order. Run each command, check its

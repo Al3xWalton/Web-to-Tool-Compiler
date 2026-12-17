@@ -1,40 +1,32 @@
 # Building the tool
 
-Do this after [operations.md](operations.md). Paths starting `../` are in w2t's `Codebase/`; the rest are in the new tool's folder.
+Do this after [operations.md](operations.md), in the folder [README.md](README.md) step 1 made. Paths starting `../` are in w2t's `Codebase/`; the rest are in the tool's folder.
 
-## 1. Scaffold
+## 1. Start from the scaffold
 
-From w2t's `Codebase/`:
+[README.md](README.md) step 1 made the tool's folder. In it:
 
-```
-method/new-tool.sh <target-dir> <name> "<App>" <base-url> ["<owner>"]
-```
-
-- `<target-dir>` must not exist, and must not be inside `Codebase/`.
-- `<name>` is the tool's name, which the user chose: `^[a-z][a-z0-9-]*$`.
-- `"<App>"` is the app's display name. `<base-url>` starts with `http://` or `https://`.
-- `"<owner>"` is the author. It defaults to `git config user.name`.
-- No value may contain `"`, `\` or `|`.
-
-The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Then:
-
-1. `cd <target-dir> && grep -rn FILL .` lists every place that needs the app. Repeat it as you work; it must print nothing at the end.
-2. Ask the user before `git init` or adding a remote. If they want a repo, check `git config user.name` and `user.email` are theirs.
-
-The template ships one example read, `whoami`. Replace it; do not keep it unless the app really has it.
+1. `grep -rn FILL .` lists every place that needs the app. Repeat it as you work; it must print nothing at the end.
+2. The template ships one example read, `whoami`. Replace it; do not keep it unless the app really has it.
 
 ## 2. Write in this order
 
 1. **The client and the session** (`crates/<name>-api/src/lib.rs`, `client.rs`).
-   - Set `DEFAULT_URL` and `COOKIE_NAME`. The base URL can be overridden with `<NAME>_URL`.
-   - `Session` holds the user's display name, the cookies and `expires_at`. The expiry belongs in the session so `auth status` can show it. If the app's sessions have a fixed length but use browser-session cookies, set `expires_at` to login time plus that length.
+   - Set `DEFAULT_URL`. The base URL can be overridden with `<NAME>_URL`.
+   - `Session` holds the user's display name (`Option`, `None` if the app has no who-am-I read, see below), the cookies and `expires_at`. The expiry belongs in the session so `auth status` can show it. `Session::new` sets `expires_at` to the earliest cookie expiry; cookies with no expiry (browser-session cookies) leave it `None`, and `auth status` says the end is not known. That is the default: only if the app's sessions have a fixed length, set it to login time plus that length.
+   - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none, delete the call in the CLI's `auth login`, save `Session::new(None, ..)` and print "Signed in."; remove `whoami` from `READ_TOOLS` and the server too.
    - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. No error, log line or test output holds a cookie value.
-   - Map the app's failures to `w2t_kit::error::Error`: 401/403 or a redirect to sign-in is `SessionExpired`, a 404 on an id is `Input`, anything else is `Http`, a changed shape is `Decode`.
-2. **The sign-in spec** (`login.rs`, function `sign_in`). Fill in the sign-in page, the paths that mean "still signing in", a CSS selector (or `cookies_present`, or `storage_key` with `StorageKey::local` or `StorageKey::session`) that exists only once signed in, and `Capture`: the cookie URLs and storage keys the app's API needs. Capture only what the reads use. Take them from the investigation. The kit owns the window; the unit test in `login.rs` checks the spec. See `../examples/demo_shared/login.rs`.
+   - `Client::get` already maps failures to `w2t_kit::error::Error`: 401, 403 and any 3xx redirect (none is followed) are `SessionExpired`, a 404 on an id is `Input`, anything else is `Http`, a changed shape is `Decode`. Change it only where the app does something else.
+2. **The sign-in spec** (`login.rs`, function `sign_in`). Fill in the sign-in page, the paths that mean "still signing in", and the selector from [investigate.md](investigate.md) step 5 that exists only once signed in. The one check is `page_past_sign_in`: the page is on the app's host, off those paths, and the selector matches. No cookie names are needed: the kit copies every cookie Chrome would send to `Capture.cookie_urls`, and REA cannot show them anyway.
+   - **`cookie_urls`:** the app's base URL, plus its API origin if that differs, so the URLs cover only the tool's own cookies. Everything sent to them is captured, then deleted from the profile.
+   - **`storage`:** only local or session storage keys (`StorageKey::local` or `StorageKey::session`) the reads use.
+   - The unit test in `login.rs` checks the spec. See `../examples/demo_shared/login.rs`.
 3. **The reads, each with fixture tests.** One `Client` method per read, calling `get`. See `notes` and `note` in `../examples/demo_shared/api.rs`. Test them as [test.md](test.md) says.
 4. **The CLI commands** (`crates/<name>-cli/src/main.rs`) and **the MCP tools** (`crates/<name>-mcp/src/main.rs`). One of each per read, with the names from [operations.md](operations.md). Update `guide.md`.
+   - A tool with arguments needs an args struct that starts with `use rmcp::schemars;` and derives `schemars::JsonSchema`. The commented example is in the template's MCP `main.rs`; `NoteArgs` in `../examples/demo-mcp.rs` is a working one.
+   - The tool's own command tests go in `crates/<name>-cli/tests/cli.rs`, against a fake app ([test.md](test.md)).
 
-Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry or pass the session's expiry.
+Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry, pass the session's expiry or, with no who-am-I read, change `auth login`'s `whoami` call.
 
 ## 3. Patterns every tool follows
 

@@ -1,7 +1,8 @@
 # __name__
 
 <!-- FILL: every FILL in this file is for the agent. Follow method/handover.md in w2t's Codebase;
-delete these comments when done. Never write "unofficial" in public text. -->
+delete these comments when done. Never write "unofficial" in public text.
+With no GitHub URL yet, use the no-repo variant of FILL-github-user (handover.md, "No repository yet"). -->
 
 A command-line tool and MCP server for __App__. `__name__` reads
 FILL: a concrete list of what the tool reads, from the app.
