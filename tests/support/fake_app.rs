@@ -48,7 +48,7 @@ fn notes() -> Vec<Value> {
 /// The `/notes` page. Like a real single-page app it loads the list with
 /// `fetch` and shows one note on a click, without navigating. Note text goes in
 /// with `textContent`, so a note that reads like an instruction stays text.
-const NOTES_PAGE: &str = r#"<h1>Notes</h1><div id="notes">Loading...</div><div id="note"></div><script>
+const NOTES_PAGE: &str = r#"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><script>
 const list = document.getElementById('notes');
 const shown = document.getElementById('note');
 fetch('/api/notes').then(r => r.json()).then(notes => {

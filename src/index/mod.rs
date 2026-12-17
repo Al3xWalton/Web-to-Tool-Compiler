@@ -8,10 +8,15 @@
 //! the app's are only counted. So the agent that reads `index.json` and
 //! `index.md` cannot see a secret or the user's data.
 //!
-//! This module drives no browser: the recorder that feeds it is separate.
+//! [`pattern`] and [`shape`] drive no browser. [`record`] is the Chrome half
+//! that feeds the builder, and [`run`] is the whole `w2t-index` flow around it.
 
+pub mod flow;
 pub mod pattern;
+pub mod record;
 pub mod shape;
+
+pub use flow::{Options, Summary, run};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;

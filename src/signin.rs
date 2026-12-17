@@ -81,7 +81,7 @@ const POLL: Duration = Duration::from_millis(750);
 /// After this many failed page reads in a row, the window is taken as closed.
 const LOST_AFTER: u32 = 4;
 /// How long a clean Chrome exit may take before the process is killed.
-const EXIT_GRACE: Duration = Duration::from_secs(10);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(10);
 /// The default time to wait for the user to sign in.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -930,10 +930,18 @@ pub async fn run(spec: &SignIn, options: &Options, progress: impl Fn(&str)) -> R
 /// hardened for a real sign-in, or (test only) headless with chromiumoxide's
 /// defaults.
 fn launch_builder(dir: &Path, options: &Options) -> BrowserConfigBuilder {
+    chrome_builder(dir, !options.headless_mock_keychain)
+}
+
+/// The launch settings both sign-in and the indexer use. `hardened` is a
+/// visible window with [`CHROME_FLAGS`] (the real key store); otherwise
+/// headless with chromiumoxide's defaults, including its mock keychain, which
+/// is only for tests.
+pub(crate) fn chrome_builder(dir: &Path, hardened: bool) -> BrowserConfigBuilder {
     let mut builder = BrowserConfig::builder()
         .user_data_dir(dir)
         .window_size(1000, 800);
-    if !options.headless_mock_keychain {
+    if hardened {
         builder = builder.with_head().disable_default_args();
         for flag in CHROME_FLAGS {
             builder = builder.arg(flag);

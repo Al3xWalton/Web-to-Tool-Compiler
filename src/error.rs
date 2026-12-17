@@ -62,6 +62,14 @@ pub enum Error {
         /// The one thing to do about it.
         next: String,
     },
+    /// `w2t-index` could not record. The caller supplies the next step.
+    #[error("{reason}")]
+    Index {
+        /// What went wrong, as one short sentence. Never holds a value from the app.
+        reason: String,
+        /// The one thing to do about it.
+        next: String,
+    },
     /// A local file could not be read or written.
     #[error("File error at {}: {source}", path.display())]
     Io {
@@ -90,6 +98,7 @@ impl Error {
             Self::Decode { .. } => "decode",
             Self::Input(_) => "input",
             Self::Update { .. } => "update",
+            Self::Index { .. } => "index",
             Self::Io { .. } => "io",
         }
     }
@@ -122,7 +131,7 @@ impl Error {
             Self::Input(_) => {
                 format!("Check the arguments against `{tool} --help`, then try again.")
             }
-            Self::Update { next, .. } => next.clone(),
+            Self::Update { next, .. } | Self::Index { next, .. } => next.clone(),
             Self::Io { .. } => {
                 "Check that the folder exists and can be written, then try again.".to_owned()
             }
@@ -202,6 +211,13 @@ mod tests {
                 },
                 "update",
             ),
+            (
+                Error::Index {
+                    reason: "Chrome closed too soon".into(),
+                    next: "Run w2t-index again.".into(),
+                },
+                "index",
+            ),
             (io_error(), "io"),
         ]
     }
@@ -213,7 +229,7 @@ mod tests {
             assert_eq!(err.class(), want);
             assert!(seen.insert(err.class()), "duplicate class {want}");
         }
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len(), 11);
     }
 
     #[test]

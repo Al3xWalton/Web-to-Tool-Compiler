@@ -94,6 +94,15 @@ required-features = ["runtime"]
 name = "fake-app"
 required-features = ["runtime"]
 
+[[bin]]
+name = "w2t-index"
+path = "src/bin/w2t-index.rs"
+required-features = ["runtime"]
+
 [[test]]
 name = "e2e"
+required-features = ["runtime"]
+
+[[test]]
+name = "index_chrome"
 required-features = ["runtime"]
