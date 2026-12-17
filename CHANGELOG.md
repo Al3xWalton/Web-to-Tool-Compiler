@@ -1,0 +1,25 @@
+# Changelog
+
+## 0.1.0 (not yet released)
+
+w2t, the Web-to-Tool Compiler, is a method a coding agent follows to build a
+command-line tool and MCP server for one website you sign in to, plus the
+kit and indexer it uses. Nothing is released yet; this is what exists.
+
+- **The kit, `w2t-kit`:** sign-in in the tool's own Chrome window, the session
+  in the macOS Keychain or the Secret Service, MCP helpers, and the family
+  commands (`auth login|status|logout`, `update`, `mcp install`, `--json`,
+  `--version`) that every built tool shares.
+- **The indexer, `w2t-index`:** you sign in; it explores the site by itself
+  and writes `index.json` and `index.md`, recording URL patterns and layouts,
+  never values. It never presses buttons or submits forms.
+- **The method,** in `method/`: investigate, operations, build, test and
+  handover pages for an agent to follow.
+- **The template,** `method/templates/tool/`, and `method/new-tool.sh`, which
+  copies it into a new tool workspace.
+- **An example tool, `demo`,** in `examples/`, built only on the kit, with a
+  fake app and an end-to-end test.
+- **Tried on:** three real websites, two that sign in with cookies and one
+  with renewing tokens.
+- **Not yet seen:** token renewal on a real session over an hour old, sign-in
+  on Linux, and the method followed by Codex or Cursor.
