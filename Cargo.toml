@@ -18,35 +18,54 @@ unwrap_used = "deny"
 [lints.cargo]
 unused_dependencies = "allow"
 
+# `runtime` is everything but `build` and `error`. A tool's build.rs only needs
+# `build::stamp()`, so its build-dependency is
+# `w2t-kit = { ..., default-features = false }`: without this feature the
+# build script compiles thiserror and nothing else, not chromiumoxide, rmcp,
+# keyring and clap a second time.
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:clap",
+    "dep:chromiumoxide",
+    "dep:futures",
+    "dep:tokio",
+    "dep:rmcp",
+    "dep:schemars",
+    "dep:keyring",
+]
+
 [dependencies]
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 thiserror = "2"
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 # The command-line pieces every tool shares (src/cli.rs). Default features plus
 # derive, exactly as in the founder's CLIs.
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"], optional = true }
 
 # Sign-in drives Chrome. Features as in the founder's CLIs; tokio only gets
 # what signin.rs uses (spawn, sleep, timeout).
-chromiumoxide = { version = "0.9", default-features = false }
-futures = "0.3"
-tokio = { version = "1", features = ["rt", "time"] }
+chromiumoxide = { version = "0.9", default-features = false, optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
 
 # The MCP helpers (src/mcp.rs). rmcp: only what a stdio server needs, as in the
 # founder's CLIs. schemars is the version rmcp 3.15 uses, so output schemas
 # and `Json<T>` agree.
-rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "macros"] }
-schemars = "1.2"
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "macros"], optional = true }
+schemars = { version = "1.2", optional = true }
 
 # keyring falls back to a mock in-memory store on any platform without a
 # feature, so each real store is enabled only on its own platform, and
 # src/session.rs refuses (NoKeyStore) everywhere else.
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+keyring = { version = "3", features = ["apple-native"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"], optional = true }
 
 # Dev-only: the example tool `demo` (examples/), its fake app and the
 # end-to-end test (tests/e2e.rs). A built tool depends on the kit, not the
@@ -55,3 +74,21 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-std", "sync", "time"] }
+
+# The example tool and the end-to-end test use the runtime modules, so they are
+# skipped under `--no-default-features`.
+[[example]]
+name = "demo"
+required-features = ["runtime"]
+
+[[example]]
+name = "demo-mcp"
+required-features = ["runtime"]
+
+[[example]]
+name = "fake-app"
+required-features = ["runtime"]
+
+[[test]]
+name = "e2e"
+required-features = ["runtime"]
