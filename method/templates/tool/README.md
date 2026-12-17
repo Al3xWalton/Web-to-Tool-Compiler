@@ -87,7 +87,7 @@ Add `--json` to any command for machine-readable output.
 
 - `whoami`: FILL: replace with one bullet per app command.
 - `auth login | status | logout`: manage the sign-in, kept in the system key store.
-- `mcp install --client claude|codex|cursor`, `update [--apply]`.
+- `mcp install --client claude|codex|cursor`, `update [--apply]`, `usage` (print the guide).
 - `--help`: see every option.
 
 ## Notes

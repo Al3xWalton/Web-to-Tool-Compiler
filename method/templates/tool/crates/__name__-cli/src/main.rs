@@ -48,6 +48,8 @@ enum Command {
     Auth(AuthCommand),
     /// Check for a newer build; --apply installs it.
     Update(UpdateArgs),
+    /// Print the guide to the tool.
+    Usage,
     /// Add the MCP server to an agent.
     #[command(subcommand)]
     Mcp(McpCommand),
@@ -104,6 +106,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Auth(AuthCommand::Logout) => cli::auth_logout(&mut out, json, &store)?,
         Command::Update(args) => {
             cli::update(&mut out, json, &BUILD, app_api::UPDATE_STEPS, args.apply)?;
+        }
+        Command::Usage => {
+            print_result(&mut out, json, &json!({"guide": GUIDE}), GUIDE);
         }
         Command::Mcp(McpCommand::Install { client }) => {
             cli::mcp_install(

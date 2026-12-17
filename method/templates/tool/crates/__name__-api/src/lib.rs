@@ -34,7 +34,7 @@ pub const COOKIE_NAME: &str = "FILL-cookie-name";
 /// Every MCP tool the server offers. All of them only read. `mcp install`
 /// prints this list, and the server's own tests check that it serves exactly
 /// these. Add a tool here when you add it to the server.
-pub const READ_TOOLS: [&str; 3] = ["usage", "auth_status", "whoami"];
+pub const READ_TOOLS: [&str; 4] = ["usage", "auth_status", "update", "whoami"];
 
 /// [`READ_TOOLS`] as `mcp install` wants them.
 #[must_use]

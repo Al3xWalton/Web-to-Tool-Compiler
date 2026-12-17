@@ -34,7 +34,7 @@ The template ships one example read, `whoami`. Replace it; do not keep it unless
 3. **The reads, each with fixture tests.** One `Client` method per read, calling `get`. See `notes` and `note` in `../examples/demo_shared/api.rs`. Test them as [test.md](test.md) says.
 4. **The CLI commands** (`crates/<name>-cli/src/main.rs`) and **the MCP tools** (`crates/<name>-mcp/src/main.rs`). One of each per read, with the names from [operations.md](operations.md). Update `guide.md`.
 
-Do not touch `auth`, `update` or `mcp` in the CLI, or `auth_status` and `usage` in the server, except to add a `READ_TOOLS` entry or pass the session's expiry.
+Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry or pass the session's expiry.
 
 ## 3. Patterns every tool follows
 

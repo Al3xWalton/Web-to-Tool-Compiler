@@ -102,7 +102,7 @@ async fn the_server_serves_exactly_the_listed_read_only_tools() -> TestResult {
     }
     for tool in tools
         .iter()
-        .filter(|t| !["usage", "auth_status"].contains(&&*t.name))
+        .filter(|t| !["usage", "auth_status", "update"].contains(&&*t.name))
     {
         assert!(
             tool.output_schema.is_some(),

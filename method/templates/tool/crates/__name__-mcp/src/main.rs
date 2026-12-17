@@ -15,6 +15,7 @@ use w2t_kit::build::BuildInfo;
 use w2t_kit::error::Error;
 use w2t_kit::mcp::{self, check_start, failure, success, untrusted};
 use w2t_kit::session::SessionStore;
+use w2t_kit::update::check_build;
 
 /// The build: its version, and where it came from (stamped by `build.rs`).
 static BUILD: BuildInfo = w2t_kit::build_info!();
@@ -68,6 +69,36 @@ impl Server {
     )]
     async fn usage(&self) -> CallToolResult {
         mcp::usage(GUIDE)
+    }
+
+    /// Whether a newer build exists.
+    #[tool(
+        description = "Check whether a newer __name__ build exists (the installed build against origin/main, with the list of changes) and return the steps to update it. It only checks, with a fetch in the tool's own source clone; it never installs. Call when the user asks to update, or a tool seems missing.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn update(&self) -> CallToolResult {
+        // The check runs git, so it stays off the async threads. A check that
+        // cannot complete still succeeds, with the reason in `status`.
+        let checked =
+            tokio::task::spawn_blocking(|| check_build(&BUILD, app_api::UPDATE_STEPS)).await;
+        match checked {
+            Ok(status) => success(&json!({
+                "installed": BUILD.version_line(),
+                "status": status,
+            })),
+            Err(e) => failure(
+                TOOL,
+                &Error::Update {
+                    reason: format!("The update check stopped: {e}"),
+                    next: "Tell the user; they can run the tool's update command in a terminal."
+                        .into(),
+                },
+            ),
+        }
     }
 
     // FILL: replace `whoami` with the app's real tools (and add each name to
