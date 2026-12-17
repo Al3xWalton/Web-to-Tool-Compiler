@@ -28,7 +28,7 @@ struct DemoServer {
     store: SessionStore,
     client: Client,
     user: Option<String>,
-    /// Calls that use the session run one at a time (the CLIs' rule), so a
+    /// Calls that use the session run one at a time, so a
     /// tool that renews it never has two calls spend one refresh token.
     session_calls: Arc<Mutex<()>>,
 }

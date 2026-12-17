@@ -29,10 +29,9 @@ use super::record::Stop;
 
 /// Words that mark a link as one that could change the account or end the
 /// session. A link whose path or query (lowercased, percent-decoded) contains
-/// any of them is never visited. The list grew from a real run, which followed
-/// links that start quiz attempts, show a mobile sign-in code, report a
-/// profile picture and duplicate an item. It can never be complete: an app can
-/// change something on a plain page visit.
+/// any of them is never visited. The list covers links that start timed
+/// attempts, show a sign-in code, report an item, or duplicate or change one.
+/// It can never be complete: an app can change something on a plain page visit.
 pub const UNSAFE_WORDS: [&str; 45] = [
     "logout",
     "log_out",
@@ -66,7 +65,8 @@ pub const UNSAFE_WORDS: [&str; 45] = [
     // a third party, which can create an account there.
     "launch",
     "external_tool",
-    // Added after a real run followed links like these.
+    // Links that start timed attempts, show a sign-in code, report an item, or duplicate or
+    // change one.
     "taking",
     "take_quiz",
     "attempt",

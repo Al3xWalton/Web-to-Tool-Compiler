@@ -647,7 +647,7 @@ impl IndexBuilder {
 
     /// The header names of a request already given to [`IndexBuilder::request`].
     /// `names` come from [`record::header_names`]; each is checked again here
-    /// ([`header_name_ok`]). A request to an unknown endpoint is ignored.
+    /// (`header_name_ok`). A request to an unknown endpoint is ignored.
     pub fn request_headers(&mut self, method: &str, url: &str, names: &[String]) {
         let Some(key) = self.endpoint_key(method, url) else {
             return;
@@ -710,7 +710,7 @@ impl IndexBuilder {
 
     /// The landmark selectors seen on a page. Only pages on an app origin
     /// count; a selector that is not one of the forms the recorder can make
-    /// (see [`selector_ok`]) is dropped. They are kept as a set per page
+    /// (see `selector_ok`) is dropped. They are kept as a set per page
     /// pattern, at most 100 each, and for at most 500 patterns.
     pub fn landmarks(&mut self, page_url: &str, selectors: Vec<String>) {
         let Some(parsed) = pattern::parse(page_url) else {

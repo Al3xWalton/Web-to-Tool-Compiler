@@ -7,7 +7,7 @@
 //!   and its `build.rs` calls [`stamp`]. That records the git commit, its
 //!   date, whether the source was modified and where the source lives, as
 //!   `W2T_*` environment values for the crate being built.
-//! - **Run time.** The tool calls [`build_info!`] to read those values into a
+//! - **Run time.** The tool calls `build_info!` to read those values into a
 //!   [`BuildInfo`], whose [`BuildInfo::version_line`] is what `--version`
 //!   prints.
 //!
@@ -108,7 +108,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// What a build is: its version and where it came from. Make one with
-/// [`build_info!`].
+/// `build_info!`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildInfo {
     /// The crate version, e.g. `0.1.0`.

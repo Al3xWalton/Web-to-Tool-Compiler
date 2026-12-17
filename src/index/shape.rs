@@ -5,7 +5,7 @@
 //! data (ids, emails, tokens, names) becomes a [`Shape::Map`], which stores
 //! only the shape of its values. An object is a map when a key has a character
 //! no field name needs (`.`, `-`, `@`, a space), when it has more than
-//! [`MAX_KEYS`] keys, or when it has three or more keys that all hold one
+//! `MAX_KEYS` keys, or when it has three or more keys that all hold one
 //! similar object or array shape (a dictionary keyed by names).
 
 use std::collections::BTreeMap;
@@ -399,7 +399,7 @@ fn normalize(parts: Vec<Shape>) -> Shape {
 /// Combine the shapes of two samples of the same thing. A key missing on one
 /// side becomes optional; `null` plus X becomes a union; an object and a map
 /// become a map, and so do two objects that together hold more than
-/// [`MAX_KEYS`] keys.
+/// `MAX_KEYS` keys.
 pub fn merge(a: &Shape, b: &Shape) -> Shape {
     match (a, b) {
         (Shape::Unknown, x) | (x, Shape::Unknown) => x.clone(),

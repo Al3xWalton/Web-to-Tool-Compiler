@@ -220,7 +220,7 @@ fn parse_query(q: &str) -> Vec<(String, QueryValue)> {
 
 /// The query pairs of a URL whose value may be compared with the sources (see
 /// [`super::sources`]): `(key, decoded value)` for each key that is shown as
-/// itself and is not one of [`DATA_KEYS`] (free text or a secret). The values
+/// itself and is not one of `DATA_KEYS` (free text or a secret). The values
 /// are raw and exist only to be hashed at once; nothing keeps them. `None`
 /// for a URL [`parse`] refuses.
 pub fn query_pairs_for_hashing(url: &str) -> Option<Vec<(String, String)>> {

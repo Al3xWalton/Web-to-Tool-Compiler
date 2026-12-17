@@ -445,7 +445,7 @@ pub fn header_hashes(
 }
 
 /// Hashes the query values of a request URL that can be compared (see
-/// [`super::pattern::query_pairs_for_hashing`]); at least [`MIN_LEN`]
+/// [`super::pattern::query_pairs_for_hashing`]); at least `MIN_LEN`
 /// characters, whole or per part. The values are read here and dropped: only
 /// the key and hashes come out.
 pub fn query_hashes(hasher: &RandomState, url: &str) -> Vec<QueryHash> {
