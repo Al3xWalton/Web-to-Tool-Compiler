@@ -9,8 +9,10 @@
 //! `index.md` cannot see a secret or the user's data.
 //!
 //! [`pattern`] and [`shape`] drive no browser. [`record`] is the Chrome half
-//! that feeds the builder, and [`run`] is the whole `w2t-index` flow around it.
+//! that feeds the builder, [`crawl`] follows the app's links once the user has
+//! signed in, and [`run`] is the whole `w2t-index` flow around it.
 
+pub mod crawl;
 pub mod flow;
 pub mod pattern;
 pub mod record;
@@ -59,9 +61,10 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 6] = [
+pub const LIMITS: [&str; 7] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
-    "Only what you browsed: an endpoint that was not requested is not listed.",
+    "Only what was visited: an endpoint that was not requested is not listed.",
+    "Exploration follows links only; anything behind a button or form is missed unless the user clicks it with --keep-open.",
     "Requests to origins other than the app's are counted, nothing more.",
     "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",
     "Query values are kept only as short lowercase words, never for keys that can carry text or a secret.",
@@ -189,6 +192,9 @@ pub struct Index {
     pub selectors: Vec<String>,
     /// Requests to other origins, counted only.
     pub other_origins: Vec<OtherOrigin>,
+    /// What the exploration did; absent when it was not run (`--no-crawl`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crawl: Option<crawl::Crawl>,
 }
 
 #[derive(Default)]
@@ -525,6 +531,7 @@ impl IndexBuilder {
                 .into_iter()
                 .map(|(origin, count)| OtherOrigin { origin, count })
                 .collect(),
+            crawl: None,
         }
     }
 
@@ -693,6 +700,16 @@ impl Index {
             if n > 0 {
                 md.push_str(&format!("- {what}: {n}\n"));
             }
+        }
+        if let Some(c) = &self.crawl {
+            md.push_str(&format!(
+                "- Exploration: {} pages of {} kinds followed by link; {} links skipped as unsafe, {} past the limit per kind; stopped because {}\n",
+                c.pages_visited,
+                c.kinds,
+                c.skipped_unsafe,
+                c.skipped_full,
+                c.stopped_because.words()
+            ));
         }
         for l in &self.limits {
             md.push_str(&format!("- {l}\n"));

@@ -8,12 +8,19 @@
 //! |---|---|
 //! | `GET /login` | a sign-in page with a form |
 //! | `POST /login` | sets `demo_sid` (HttpOnly, host-only), redirects to `/notes` |
-//! | `GET /notes` | a small single-page app with `#notes` that loads `/api/notes` with `fetch` and shows one note in `#note` on a click, never navigating (or a redirect to `/login` when signed out) |
+//! | `GET /notes` | a small single-page app with `#notes` that loads `/api/notes` with `fetch` and shows one note in `#note` on a click, never navigating (or a redirect to `/login` when signed out). It also links to `/notes/<id>` and `/notes/<id>/delete` for each note, and holds the trap links below |
+//! | `GET /notes/<id>` | a page whose script fetches `/api/notes/<id>` (or a redirect to `/login`) |
+//! | `GET /logout` | trap: clears every session, redirects to `/login` |
+//! | `GET /notes/<id>/delete` | trap: only records that it was hit |
+//! | `GET /files/1/download` | trap: only records that it was hit |
+//! | `GET /files/2/report` | trap, linked with a `download` attribute: only records that it was hit |
 //! | `GET /api/me` | `{"name": "Test User"}`, or 401 |
 //! | `GET /api/notes` | a JSON list of notes, or 401 |
 //! | `GET /api/notes/<id>` | one note, or 404 (or 401) |
 //!
-//! Every cookie the app has issued is valid until [`FakeApp::reset_sessions`].
+//! Every cookie the app has issued is valid until [`FakeApp::reset_sessions`]
+//! (or a hit on `/logout`). A crawler must never hit a trap: see
+//! [`FakeApp::trap_hits`].
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -48,7 +55,7 @@ fn notes() -> Vec<Value> {
 /// The `/notes` page. Like a real single-page app it loads the list with
 /// `fetch` and shows one note on a click, without navigating. Note text goes in
 /// with `textContent`, so a note that reads like an instruction stays text.
-const NOTES_PAGE: &str = r#"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><script>
+const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a></nav><script>
 const list = document.getElementById('notes');
 const shown = document.getElementById('note');
 fetch('/api/notes').then(r => r.json()).then(notes => {
@@ -64,14 +71,31 @@ fetch('/api/notes').then(r => r.json()).then(notes => {
       });
     });
     list.appendChild(item);
+    for (const [href, label] of [['/notes/' + n.id, 'Open'], ['/notes/' + n.id + '/delete', 'Delete']]) {
+      const link = document.createElement('a');
+      link.href = href;
+      link.textContent = label;
+      document.getElementById('links').appendChild(link);
+    }
   }
 });
-</script>"#;
+</script>"##;
+
+/// The `/notes/<id>` page: loads one note with `fetch` and shows it.
+fn note_page(id: u64) -> String {
+    format!(
+        "<h1>Note</h1><main id=\"note-page\">Loading...</main><a href=\"/notes\">Back</a><script>\
+         fetch('/api/notes/{id}').then(r => r.json()).then(n => {{ \
+         document.getElementById('note-page').textContent = n.title; }});</script>"
+    )
+}
 
 #[derive(Default)]
 struct State {
     sessions: Mutex<HashSet<String>>,
     counter: AtomicU64,
+    /// The trap routes that were hit, in order.
+    traps: Mutex<Vec<String>>,
 }
 
 impl State {
@@ -80,6 +104,12 @@ impl State {
             .lock()
             .map(|s| s.contains(sid))
             .unwrap_or(false)
+    }
+
+    fn trap(&self, path: &str) {
+        if let Ok(mut traps) = self.traps.lock() {
+            traps.push(path.to_owned());
+        }
     }
 
     fn issue(&self) -> String {
@@ -148,6 +178,21 @@ impl FakeApp {
     /// accepts until [`FakeApp::reset_sessions`].
     pub fn new_session(&self) -> String {
         self.state.issue()
+    }
+
+    /// How many cookies are valid.
+    pub fn session_count(&self) -> usize {
+        self.state.sessions.lock().map_or(0, |s| s.len())
+    }
+
+    /// The trap routes (`/logout`, `/notes/<id>/delete`, `/files/...`) that
+    /// were hit, in order. Empty if nothing followed a dangerous link.
+    pub fn trap_hits(&self) -> Vec<String> {
+        self.state
+            .traps
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
     }
 
     /// Forgets every issued cookie, so each one now gets a 401.
@@ -273,6 +318,30 @@ fn route(req: &Request, state: &State) -> Response {
         ),
         ("GET", "/notes") if signed_in => page(NOTES_PAGE),
         ("GET", "/notes") => redirect("/login", vec![]),
+        ("GET", "/logout") => {
+            state.trap("/logout");
+            if let Ok(mut sessions) = state.sessions.lock() {
+                sessions.clear();
+            }
+            redirect("/login", vec![])
+        }
+        ("GET", path @ ("/files/1/download" | "/files/2/report")) => {
+            state.trap(path);
+            page("<h1>File</h1>")
+        }
+        ("GET", path) if path.starts_with("/notes/") && path.ends_with("/delete") => {
+            state.trap("/notes/<id>/delete");
+            page("<h1>Deleted</h1>")
+        }
+        ("GET", path) if path.starts_with("/notes/") && !signed_in => redirect("/login", vec![]),
+        ("GET", path) if path.starts_with("/notes/") => {
+            match path.trim_start_matches("/notes/").parse::<u64>() {
+                Ok(id) if notes().iter().any(|n| n["id"].as_u64() == Some(id)) => {
+                    page(&note_page(id))
+                }
+                _ => json_response("404 Not Found", &json!({"error": "no such note"})),
+            }
+        }
         ("GET", "/api/me") if signed_in => json_response("200 OK", &json!({"name": USER_NAME})),
         ("GET", "/api/notes") if signed_in => json_response("200 OK", &Value::Array(notes())),
         ("GET", path) if path.starts_with("/api/") && !signed_in => unauthorised(),
@@ -308,6 +377,7 @@ fn handle(mut stream: TcpStream, state: &State) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // tests may panic
 mod tests {
     use super::*;
 
@@ -325,6 +395,37 @@ mod tests {
         assert!(page.contains("fetch('/api/notes')"));
         assert!(page.contains("textContent"));
         assert!(!page.contains("innerHTML"));
+        assert!(page.contains("href=\"/logout\""));
         assert_eq!(route(&req(None), &state).status, "303 See Other");
+    }
+
+    #[test]
+    fn note_pages_fetch_their_note_and_traps_record_their_hits() {
+        let state = State::default();
+        let sid = state.issue();
+        let get = |path: &str, signed_in: bool| {
+            route(
+                &Request {
+                    method: "GET".into(),
+                    path: path.into(),
+                    cookie: signed_in.then(|| format!("{COOKIE_NAME}={sid}")),
+                },
+                &state,
+            )
+        };
+        assert!(get("/notes/2", true).body.contains("fetch('/api/notes/2')"));
+        assert_eq!(get("/notes/9", true).status, "404 Not Found");
+        assert_eq!(get("/notes/2", false).status, "303 See Other");
+        assert!(state.traps.lock().unwrap().is_empty());
+        get("/notes/2/delete", true);
+        get("/files/1/download", true);
+        assert_eq!(
+            *state.traps.lock().unwrap(),
+            vec!["/notes/<id>/delete", "/files/1/download"]
+        );
+        // Logging out ends every session.
+        assert!(state.is_valid(&sid));
+        get("/logout", true);
+        assert!(!state.is_valid(&sid));
     }
 }

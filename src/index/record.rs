@@ -87,6 +87,9 @@ pub enum Stop {
     TimedOut,
     /// Ctrl-C.
     Interrupted,
+    /// The exploration finished and the run was not asked to keep the window
+    /// open.
+    Crawled,
 }
 
 /// What the recorder counted that the index does not hold.
@@ -173,6 +176,11 @@ impl Recorder {
             attached: Mutex::new(HashSet::new()),
             tasks: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The app's origins, as given to [`Recorder::new`].
+    pub fn origins(&self) -> Vec<String> {
+        self.shared.app_origins.iter().cloned().collect()
     }
 
     /// Opens `url` in the browser's first tab (or a new one) with the

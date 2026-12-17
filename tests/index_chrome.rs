@@ -2,9 +2,10 @@
 //! Headless Chrome with a temporary profile and chromiumoxide's mock keychain;
 //! never a real website. Run with `cargo test index -- --ignored`.
 //!
-//! The test plays the user through CDP: it signs in, opens `/notes`, whose
-//! script fetches `/api/notes` while the page loads, clicks two notes, loads
-//! `/notes` again and closes every tab.
+//! The manual tests play a browsing user through CDP: sign in, open `/notes`
+//! (whose script fetches `/api/notes` while the page loads), click two notes,
+//! load `/notes` again and close every tab. The exploring tests play a user who
+//! only signs in; the indexer follows the links itself.
 
 #[path = "support/fake_app.rs"]
 mod fake_app;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use chromiumoxide::Page;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
+use w2t_kit::index::crawl::CrawlEnd;
 use w2t_kit::index::record::{Recorder, Stop};
 use w2t_kit::index::{self, Index, Options};
 
@@ -208,6 +210,7 @@ async fn index_run_writes_the_index_and_removes_the_profile() -> TestResult {
     let out = dir.join("evidence");
     let mut options = Options::new(format!("{base}/login"), &out);
     options.headless = true;
+    options.crawl = false;
     options.timeout = Duration::from_secs(90);
 
     let progress = |line: &str| eprintln!("progress: {line}");
@@ -280,6 +283,7 @@ async fn index_run_removes_the_profile_when_writing_fails() -> TestResult {
     std::fs::create_dir_all(out.join("index.json"))?;
     let mut options = Options::new(format!("{}/login", app.url()), &out);
     options.headless = true;
+    options.crawl = false;
     options.timeout = Duration::from_secs(3);
     let err = index::run(&options, |_| {}).await.expect_err("write fails");
     eprintln!("error: {err}");
@@ -302,6 +306,7 @@ async fn index_run_stops_cleanly_on_sigterm() -> TestResult {
     let out = dir.join("evidence");
     let mut options = Options::new(format!("{}/login", app.url()), &out);
     options.headless = true;
+    options.crawl = false;
     options.timeout = Duration::from_secs(60);
     let user = async |_: &Browser, _: &Page| {
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -317,6 +322,175 @@ async fn index_run_stops_cleanly_on_sigterm() -> TestResult {
     assert_eq!(summary.stopped, Stop::Interrupted);
     assert!(out.join("index.json").exists());
     assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
+    app.stop();
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// What a user who only signs in does: submits the sign-in form, nothing more.
+async fn sign_in_only(page: &Page) -> TestResult {
+    page.find_element("button").await?.click().await?;
+    Ok(())
+}
+
+/// After the exploring, nothing a crawler must not touch was touched, the
+/// index holds the reads and no value, and nothing is left behind.
+fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResult {
+    assert!(
+        app.trap_hits().is_empty(),
+        "a trap was hit: {:?}",
+        app.trap_hits()
+    );
+    assert!(app.session_count() >= 1, "the session was ended");
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
+    assert_no_values(out);
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
+    let endpoint = |path: &str| {
+        json["endpoints"]
+            .as_array()
+            .and_then(|all| {
+                all.iter()
+                    .find(|e| e["method"] == "GET" && e["path"] == path && e["origin"] == base)
+            })
+            .cloned()
+    };
+    let list = endpoint("/api/notes").expect("GET /api/notes was found by exploring");
+    assert!(list["count"].as_u64() >= Some(1), "{list}");
+    let one = endpoint("/api/notes/{id}").expect("GET /api/notes/{id} was found by exploring");
+    assert!(one["count"].as_u64() >= Some(3), "one note per link: {one}");
+    let md = std::fs::read_to_string(out.join("index.md"))?;
+    assert!(md.contains("- Exploration: "), "{md}");
+    assert!(md.contains("Exploration follows links only"), "{md}");
+    Ok(())
+}
+
+/// The user only signs in. The indexer notices, follows the links, never
+/// touches the log-out, delete or download links, then finishes by itself.
+#[tokio::test]
+#[ignore = "needs Google Chrome; run with --ignored"]
+async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
+    let app = fake_app::FakeApp::start(0)?;
+    let base = app.url();
+    let dir = temp_dir("crawl");
+    let out = dir.join("evidence");
+    let mut options = Options::new(format!("{base}/login"), &out);
+    options.headless = true;
+    options.timeout = Duration::from_secs(120);
+
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let progress = |line: &str| {
+        eprintln!("progress: {line}");
+        lines.borrow_mut().push(line.to_owned());
+    };
+    let played = std::cell::RefCell::new(Ok(()));
+    let user = async |_: &Browser, page: &Page| {
+        *played.borrow_mut() = sign_in_only(page).await;
+    };
+    let summary = tokio::time::timeout(
+        Duration::from_secs(150),
+        index::flow::run_with_user(&options, progress, user),
+    )
+    .await??;
+    played.into_inner()?;
+    eprintln!("summary: {summary:?}");
+    assert_eq!(summary.stopped, Stop::Crawled);
+    let crawl = summary.crawl.clone().expect("a crawl summary");
+    assert_eq!(crawl.stopped_because, CrawlEnd::QueueEmpty, "{crawl:?}");
+    // /notes, and one page per note.
+    assert_eq!(crawl.pages_visited, 4, "{crawl:?}");
+    assert_eq!(crawl.kinds, 2, "{crawl:?}");
+    assert!(crawl.skipped_unsafe >= 4, "{crawl:?}");
+
+    // The messages say what happens and never show a link.
+    let lines = lines.into_inner();
+    assert!(
+        lines.iter().any(|l| l.starts_with("Signed in. Exploring")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "Finished exploring."),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains("127.0.0.1") && !l.contains("/notes")),
+        "a URL was printed: {lines:?}"
+    );
+    assert_explored(&app, &out, &base)?;
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
+    assert_eq!(json["crawl"]["stopped_because"], "queue_empty");
+    assert_eq!(json["crawl"]["pages_visited"], 4);
+
+    app.stop();
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// With `keep_open` recording goes on after the exploring, until the window is
+/// closed, and says so.
+#[tokio::test]
+#[ignore = "needs Google Chrome; run with --ignored"]
+async fn index_run_keeps_recording_after_exploring_with_keep_open() -> TestResult {
+    let app = fake_app::FakeApp::start(0)?;
+    let base = app.url();
+    let dir = temp_dir("keep");
+    let out = dir.join("evidence");
+    let mut options = Options::new(format!("{base}/login"), &out);
+    options.headless = true;
+    options.keep_open = true;
+    options.timeout = Duration::from_secs(120);
+
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let progress = |line: &str| {
+        eprintln!("progress: {line}");
+        lines.borrow_mut().push(line.to_owned());
+    };
+    let played = std::cell::RefCell::new(Ok(()));
+    let user = async |browser: &Browser, page: &Page| {
+        let result = async {
+            sign_in_only(page).await?;
+            for _ in 0..600 {
+                if lines
+                    .borrow()
+                    .iter()
+                    .any(|l| l.starts_with("Finished exploring. Click anything"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Still recording: this click's read is included.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for page in browser.pages().await? {
+                let _ = page.close().await;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+        .await;
+        *played.borrow_mut() = result;
+    };
+    let summary = tokio::time::timeout(
+        Duration::from_secs(150),
+        index::flow::run_with_user(&options, progress, user),
+    )
+    .await??;
+    played.into_inner()?;
+    assert_eq!(summary.stopped, Stop::Closed);
+    let crawl = summary.crawl.expect("a crawl summary");
+    assert_eq!(crawl.stopped_because, CrawlEnd::QueueEmpty, "{crawl:?}");
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|l| l.contains("then close the window")),
+        "{:?}",
+        lines.borrow()
+    );
+    assert_explored(&app, &out, &base)?;
+
     app.stop();
     std::fs::remove_dir_all(&dir)?;
     Ok(())

@@ -1,6 +1,7 @@
-//! `w2t-index <URL> --out <DIR>`: opens a visible Chrome on an app, records
-//! the requests the app's own pages make while the user browses, and writes
-//! `index.json` and `index.md` (URL patterns and JSON layouts, never values).
+//! `w2t-index <URL> --out <DIR>`: opens a visible Chrome on an app. The user
+//! only signs in; the indexer then follows the app's links by itself, records
+//! the requests the pages make, and writes `index.json` and `index.md` (URL
+//! patterns and JSON layouts, never values).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,14 +10,21 @@ use std::time::Duration;
 use clap::Parser;
 use w2t_kit::cli;
 use w2t_kit::error::Error;
+use w2t_kit::index::crawl::{DEFAULT_MAX_PAGES, MAX_PAGES_CAP};
 use w2t_kit::index::{self, Options};
 
 /// What the user is told once Chrome is open.
-const GUIDE: &str = "Chrome is open. Sign in, then visit the pages the tool should read; \
+const GUIDE: &str = "Chrome is open. Sign in, then leave the window alone: w2t-index explores \
+the app by itself and says when it has finished. \
+While Chrome is open, other programs on this computer can reach it; close it when done.";
+
+/// What the user is told with `--no-crawl`.
+const GUIDE_MANUAL: &str = "Chrome is open. Sign in, then visit the pages the tool should read; \
 open an item or two of each kind. Close the Chrome window when you're done. \
 While Chrome is open, other programs on this computer can reach it; close it when done.";
 
-/// Record what an app's pages request, to index its API.
+/// Index an app's API: sign in, and w2t-index follows the app's links and
+/// records what its pages request.
 #[derive(Debug, Parser)]
 #[command(name = "w2t-index", version)]
 struct Args {
@@ -34,6 +42,16 @@ struct Args {
     /// Stop on its own after this many minutes.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=240))]
     minutes: u64,
+    /// After exploring, keep the window open so you can click what sits behind
+    /// buttons; close the window to finish.
+    #[arg(long, conflicts_with = "no_crawl")]
+    keep_open: bool,
+    /// Don't explore: you browse the app yourself and close the window.
+    #[arg(long)]
+    no_crawl: bool,
+    /// The most pages to explore.
+    #[arg(long, default_value_t = DEFAULT_MAX_PAGES as u64, value_parser = clap::value_parser!(u64).range(1..=MAX_PAGES_CAP as u64))]
+    max_pages: u64,
 }
 
 impl Args {
@@ -44,6 +62,9 @@ impl Args {
             options.sign_in_paths = self.sign_in_paths;
         }
         options.timeout = Duration::from_secs(self.minutes * 60);
+        options.crawl = !self.no_crawl;
+        options.keep_open = self.keep_open;
+        options.max_pages = usize::try_from(self.max_pages).unwrap_or(MAX_PAGES_CAP);
         options
     }
 }
@@ -51,6 +72,7 @@ impl Args {
 fn main() -> ExitCode {
     let args = Args::parse();
     let out = args.out.clone();
+    let guide = if args.no_crawl { GUIDE_MANUAL } else { GUIDE };
     let options = args.options();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -68,7 +90,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(index::run(&options, |line| {
         cli::progress(line);
         if line == "Chrome is open." {
-            cli::progress(GUIDE);
+            cli::progress(guide);
         }
     }));
     match result {
@@ -79,6 +101,14 @@ fn main() -> ExitCode {
                 summary.pages,
                 dir = out.display()
             );
+            if let Some(crawl) = &summary.crawl {
+                println!(
+                    "Explored {} pages ({} kinds); stopped because {}.",
+                    crawl.pages_visited,
+                    crawl.kinds,
+                    crawl.stopped_because.words()
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(error) => fail(&error),
@@ -115,6 +145,46 @@ mod tests {
         assert_eq!(o.sign_in_paths, vec!["/login"]);
         assert_eq!(o.timeout, Duration::from_secs(30 * 60));
         assert!(!o.headless);
+        assert!(o.crawl);
+        assert!(!o.keep_open);
+        assert_eq!(o.max_pages, 150);
+    }
+
+    #[test]
+    fn crawl_flags() {
+        let o = parse(&["http://a.example/", "--out", "ev", "--keep-open"])
+            .unwrap()
+            .options();
+        assert!(o.crawl && o.keep_open);
+        let o = parse(&["http://a.example/", "--out", "ev", "--no-crawl"])
+            .unwrap()
+            .options();
+        assert!(!o.crawl && !o.keep_open);
+        let o = parse(&["http://a.example/", "--out", "ev", "--max-pages", "500"])
+            .unwrap()
+            .options();
+        assert_eq!(o.max_pages, 500);
+        // Keeping the window open after exploring makes no sense without it.
+        assert!(
+            parse(&[
+                "http://a.example/",
+                "--out",
+                "ev",
+                "--keep-open",
+                "--no-crawl"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn max_pages_is_bounded() {
+        let at = |n: &str| parse(&["http://a.example/", "--out", "ev", "--max-pages", n]);
+        assert!(at("0").is_err());
+        assert!(at("1").is_ok());
+        assert!(at("500").is_ok());
+        assert!(at("501").is_err());
+        assert!(at("x").is_err());
     }
 
     #[test]
@@ -152,7 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn the_start_message_warns_that_chrome_is_reachable() {
-        assert!(GUIDE.contains("other programs on this computer can reach it"));
+    fn the_start_message_says_only_sign_in_and_warns_that_chrome_is_reachable() {
+        for guide in [GUIDE, GUIDE_MANUAL] {
+            assert!(guide.contains("other programs on this computer can reach it"));
+        }
+        assert!(GUIDE.contains("Sign in, then leave the window alone"));
+        assert!(GUIDE.contains("says when it has finished"));
     }
 }

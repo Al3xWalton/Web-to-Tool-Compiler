@@ -1,5 +1,6 @@
 //! The whole `w2t-index` flow: a fresh Chrome profile, a visible Chrome, the
-//! recording, the index on disk, and a clean-up that always happens.
+//! recording, the exploration after the user has signed in (see [`crawl`]),
+//! the index on disk, and a clean-up that always happens.
 //!
 //! The Chrome profile holds the live signed-in session, so it lives in a
 //! private folder of its own (`<temp>/w2t-index/`, mode 0700, ours, not a
@@ -8,8 +9,10 @@
 //! of runs that were killed. Ctrl-C, SIGTERM and SIGHUP are listened for
 //! before Chrome starts, so a stopped run still cleans up.
 
+use std::convert::Infallible;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chromiumoxide::Page;
@@ -17,6 +20,7 @@ use chromiumoxide::browser::Browser;
 use futures::StreamExt;
 use futures::future::{Either, select};
 
+use super::crawl::{self, Crawl};
 use super::record::{Counts, Recorder, Stop};
 use super::{Index, pattern};
 use crate::error::{Error, Result};
@@ -41,12 +45,21 @@ pub struct Options {
     pub sign_in_paths: Vec<String>,
     /// How long to record before stopping on its own.
     pub timeout: Duration,
+    /// Explore by following links once the user has signed in (default). Off
+    /// (`--no-crawl`): the user browses and closes the window.
+    pub crawl: bool,
+    /// After exploring, keep recording until the window is closed, so the user
+    /// can click what sits behind buttons.
+    pub keep_open: bool,
+    /// The most pages to explore.
+    pub max_pages: usize,
     /// Test-only: headless Chrome with its mock keychain.
     pub headless: bool,
 }
 
 impl Options {
-    /// Options with the defaults: `/login`, thirty minutes, a visible Chrome.
+    /// Options with the defaults: `/login`, thirty minutes, exploring up to
+    /// 150 pages, a visible Chrome.
     pub fn new(start_url: impl Into<String>, out_dir: impl Into<PathBuf>) -> Self {
         Self {
             start_url: start_url.into(),
@@ -54,6 +67,9 @@ impl Options {
             origins: Vec::new(),
             sign_in_paths: vec!["/login".to_owned()],
             timeout: DEFAULT_TIMEOUT,
+            crawl: true,
+            keep_open: false,
+            max_pages: crawl::DEFAULT_MAX_PAGES,
             headless: false,
         }
     }
@@ -71,6 +87,8 @@ pub struct Summary {
     pub skipped: u64,
     /// Why recording stopped.
     pub stopped: Stop,
+    /// What the exploration did, if it was run.
+    pub crawl: Option<Crawl>,
 }
 
 impl Summary {
@@ -80,6 +98,7 @@ impl Summary {
             pages: index.pages.len(),
             skipped: index.skipped_urls + index.dropped_endpoints + counts.bodies_failed,
             stopped,
+            crawl: index.crawl.clone(),
         }
     }
 }
@@ -185,15 +204,42 @@ where
     let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
     let recorder = Recorder::new(origins, options.sign_in_paths.clone());
+    let explored = Mutex::new(crawl::State::new());
     let recorded = match recorder.open(&browser, &options.start_url).await {
         Ok(page) => {
             progress("Chrome is open.");
-            let (stopped, ()) = futures::future::join(
-                recorder.record(&browser, stop_signal(options.timeout, signals)),
-                user(&browser, &page),
-            )
-            .await;
-            Ok(stopped)
+            let (finished, finish) = futures::channel::oneshot::channel::<()>();
+            let stop = stop_or_crawled(options.timeout, signals, finish);
+            // Exploring runs beside the recording. It never ends on its own
+            // (after it finishes it waits), so the select below is decided by
+            // the recording; when the exploration is over and the window is not
+            // to be kept open, it asks the recording to stop.
+            let config = crawl::Config {
+                origins: recorder.origins(),
+                sign_in_paths: options.sign_in_paths.clone(),
+                max_pages: options.max_pages,
+            };
+            let exploring = async {
+                if options.crawl {
+                    let end = crawl::run(&page, &config, &explored, &progress).await;
+                    if options.keep_open && end != crawl::CrawlEnd::SessionEnded {
+                        progress(
+                            "Finished exploring. Click anything else you want included \
+                             (things behind buttons), then close the window.",
+                        );
+                    } else {
+                        progress("Finished exploring.");
+                        let _ = finished.send(());
+                    }
+                }
+                std::future::pending::<Infallible>().await
+            };
+            let recording =
+                futures::future::join(recorder.record(&browser, stop), user(&browser, &page));
+            match select(Box::pin(recording), Box::pin(exploring)).await {
+                Either::Left(((stopped, ()), _)) => Ok(stopped),
+                Either::Right((never, _)) => match never {},
+            }
         }
         Err(e) => Err(e),
     };
@@ -209,7 +255,13 @@ where
     events.abort();
 
     let stopped = recorded?;
-    let (index, counts) = recorder.finish();
+    let (mut index, counts) = recorder.finish();
+    if options.crawl {
+        let state = explored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        index.crawl = Some(state.final_crawl(stopped));
+    }
     index.write(&options.out_dir)?;
     Ok(Summary::of(&index, counts, stopped))
 }
@@ -260,6 +312,24 @@ impl Signals {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// [`stop_signal`], or [`Stop::Crawled`] once the exploration sends on
+/// `finished`. A `finished` that is dropped without sending never stops it.
+async fn stop_or_crawled(
+    limit: Duration,
+    signals: Signals,
+    finished: futures::channel::oneshot::Receiver<()>,
+) -> Stop {
+    let crawled = async {
+        if finished.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    match select(Box::pin(stop_signal(limit, signals)), Box::pin(crawled)).await {
+        Either::Left((stop, _)) => stop,
+        Either::Right(_) => Stop::Crawled,
     }
 }
 
