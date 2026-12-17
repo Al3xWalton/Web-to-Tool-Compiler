@@ -20,7 +20,7 @@ pub const TOOL: &str = "__name__";
 /// The app's display name.
 pub const APP: &str = "__App__";
 /// Where the app is, unless the `<NAME>_URL` variable (see [`base_url`]) says otherwise.
-pub const DEFAULT_URL: &str = "http://127.0.0.1:9";
+pub const DEFAULT_URL: &str = "__url__";
 /// The guide, for `usage`, the server's instructions and the CLI's help.
 pub const GUIDE: &str = include_str!("../guide.md");
 /// What `UPDATE.md` says, built in as the steps `update` shows.

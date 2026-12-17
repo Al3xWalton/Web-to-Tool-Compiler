@@ -45,10 +45,13 @@ fn script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("method/new-tool.sh")
 }
 
+/// The URL the sample is made with, one the template could not have by accident.
+const SAMPLE_URL: &str = "http://sample.test:4321";
+
 fn new_tool(target: &Path, name: &str) -> std::io::Result<Output> {
     Command::new(script())
         .arg(target)
-        .args([name, "Sample", "http://127.0.0.1:9", "Test Owner"])
+        .args([name, "Sample", SAMPLE_URL, "Test Owner"])
         .output()
 }
 
@@ -116,6 +119,13 @@ fn the_template_builds_lints_and_tests_cleanly() -> TestResult {
     }
     assert!(fill > 0, "the template has FILL markers for the agent");
     assert!(sample.join("crates/sample-mcp/tests/startup.rs").is_file());
+
+    // The URL the script was given is the one the tool calls.
+    let lib = std::fs::read_to_string(sample.join("crates/sample-api/src/lib.rs"))?;
+    assert!(
+        lib.contains(&format!("pub const DEFAULT_URL: &str = \"{SAMPLE_URL}\";")),
+        "DEFAULT_URL is not the URL passed to new-tool.sh"
+    );
 
     cargo(&sample, &target, &["fmt", "--check"])?;
     cargo(
