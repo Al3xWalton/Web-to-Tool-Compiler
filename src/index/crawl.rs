@@ -28,8 +28,11 @@ use super::record::Stop;
 
 /// Words that mark a link as one that could change the account or end the
 /// session. A link whose path or query (lowercased, percent-decoded) contains
-/// any of them is never visited.
-pub const UNSAFE_WORDS: [&str; 30] = [
+/// any of them is never visited. The list grew from a real run, which followed
+/// links that start quiz attempts, show a mobile sign-in code, report a
+/// profile picture and duplicate an item. It can never be complete: an app can
+/// change something on a plain page visit.
+pub const UNSAFE_WORDS: [&str; 45] = [
     "logout",
     "log_out",
     "log-out",
@@ -62,6 +65,22 @@ pub const UNSAFE_WORDS: [&str; 30] = [
     // a third party, which can create an account there.
     "launch",
     "external_tool",
+    // Added after a real run followed links like these.
+    "taking",
+    "take_quiz",
+    "attempt",
+    "quiz_session",
+    "start_quiz",
+    "submit",
+    "report",
+    "flag",
+    "duplicate",
+    "login",
+    "qr",
+    "mfa",
+    "otp",
+    "token",
+    "password",
 ];
 
 /// File extensions that are downloads or media, not pages.
@@ -651,10 +670,25 @@ mod tests {
             "impersonate",
             "launch",
             "external_tool",
+            "taking",
+            "take_quiz",
+            "attempt",
+            "quiz_session",
+            "start_quiz",
+            "submit",
+            "report",
+            "flag",
+            "duplicate",
+            "login",
+            "qr",
+            "mfa",
+            "otp",
+            "token",
+            "password",
         ] {
             assert!(UNSAFE_WORDS.contains(&word), "{word}");
         }
-        assert_eq!(UNSAFE_WORDS.len(), 30, "the list and this test agree");
+        assert_eq!(UNSAFE_WORDS.len(), 45, "the list and this test agree");
     }
 
     #[test]

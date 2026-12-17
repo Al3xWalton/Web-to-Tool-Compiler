@@ -72,4 +72,5 @@ Take from it:
 - Real MFA, CSRF tokens and cookie rotation are untried.
 - Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.
 - Exploration follows links only; anything behind a button or form is missed unless the user clicks it with `--keep-open`.
+- The skip-list of risky link words cannot be complete: an app can change something on a plain page visit. Use --max-pages to keep a first crawl small.
 - Only the pages visited are listed: up to 3 per kind, `--max-pages` in all, and a session that ends stops the exploring (the index says why in `crawl.stopped_because`).
