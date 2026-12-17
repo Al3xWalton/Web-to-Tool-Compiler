@@ -1,10 +1,10 @@
 # Choosing the operations
 
-Do this after [investigate.md](investigate.md). Its output is a list of operations, each with the evidence it rests on. [build.md](build.md) turns the list into code.
+Do this after [investigate.md](investigate.md). Its output is a list of operations, each resting on an endpoint in the index. [build.md](build.md) turns the list into code.
 
 ## 1. List the candidate reads
 
-- Start from what the user wants to ask the app, then match each question to what the investigation observed.
+- Start from what the user wants to ask the app, then match each question to an endpoint in `evidence/index.md`.
 - An operation you did not observe does not go on the list.
 - Prefer a few reads that answer real questions over a copy of the app's whole API.
 - Leave writes out. Add one only if the user asks for that operation by name. Then follow [Writes](#writes).
@@ -25,15 +25,15 @@ Use values the user already has in their account, and ask them for inputs you ca
 
 Keep one short table per tool in `evidence/operations.md` in the tool's folder, which the template's `.gitignore` already covers. One row per operation:
 
-| Operation | Request | Inputs 1, 2 (learn) | Input 3 (check) | Answer fields | Evidence id |
+| Operation | Request | Inputs 1, 2 (learn) | Input 3 (check) | Answer fields | Index pattern, count |
 |---|---|---|---|---|---|
 
 - `Request` is the method, the path template and the fixed parameters.
-- `Evidence id` is the `normalized_result.parent_evidence_id` of the REA result the row rests on.
-- A read seen only while a page loaded ([investigate.md](investigate.md), step 4) has method, URL and status but no body shape. Write "shape from the real run" under `Answer fields`, for example `GET /api/me/courses, 200, shape from the real run`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
+- `Index pattern, count` is the endpoint's pattern and count from `index.md`, such as `/api/notes/{id}`, 3. Inputs 1 and 2 teach it; a count below 3 means input 3 was never seen.
+- `Answer fields` come from the endpoint's layout in the index.
+- An endpoint with no layout in the index (not 2xx JSON, or 5 MB or more) has method, URL and status only. Write "shape from the real run" under `Answer fields`, for example `GET /api/me/courses, 200, shape from the real run`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
 - A read you could not observe gets a row too, with "not observed" in every input column, so it stays off the list ([step 1](#1-list-the-candidate-reads)).
 - One more row for a who-am-I read, or "none" if the app has no read that returns the signed-in account's name or id.
-- Export REA's evidence bundle into `evidence/` before closing the target. It can hold response bodies, so it never goes in git and is never shared without the user's yes.
 - The table holds shapes and example ids, not account data. If a row needs real values to make sense, keep them in the table only because it is outside git.
 
 ## 4. Decide each operation's shape

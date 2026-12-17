@@ -34,7 +34,7 @@ A debug build keeps the session in 0600 files in an owner-only folder instead of
 This uses the user's real account and Keychain. Ask first, and say what you will run.
 
 1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks. Check `<name> --version` shows a commit.
-2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 5) before a second try. Otherwise report the error text and its `next`, once.
+2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 2) before a second try. Otherwise report the error text and its `next`, once.
 3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
 4. **Run every read once** with `--json`, using inputs from a list call. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
 5. **Check each result:**
