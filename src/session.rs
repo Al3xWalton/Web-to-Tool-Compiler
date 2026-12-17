@@ -38,6 +38,30 @@ trait KeyStore {
     fn delete(&self, service: &str, account: &str) -> Result<()>;
 }
 
+/// Whether the text of a keyring `PlatformFailure` says the D-Bus session or
+/// the Secret Service is not there (as opposed to a failed read or write).
+/// The texts come from the crates keyring 3.6.3 uses on Linux:
+/// - dbus-secret-service 4.2.1 `src/error.rs:46`, `Error::Unavailable`:
+///   "No DBus session or Secret Service provider found";
+/// - libdbus (libdbus-sys 0.2.7 vendored) `bus/activation.c:1711`, when no
+///   service file provides `org.freedesktop.secrets`:
+///   "The name ... was not provided by any .service files";
+/// - libdbus `dbus/dbus-sysdeps-unix.c:1002`, no session bus socket:
+///   "Failed to connect to socket ...";
+/// - libdbus `dbus/dbus-sysdeps-unix.c:4181`, no session bus to launch:
+///   "Unable to autolaunch a dbus-daemon without a $DISPLAY for X11".
+#[cfg(any(target_os = "linux", test))]
+fn secret_service_missing(text: &str) -> bool {
+    [
+        "No DBus session or Secret Service provider found",
+        "was not provided by any .service files",
+        "Failed to connect to socket",
+        "Unable to autolaunch a dbus-daemon",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// The system key store, through `keyring`. Only built on platforms where
 /// `Cargo.toml` enables a real store; elsewhere keyring would silently use
 /// an in-memory mock, so it is not used at all.
@@ -60,11 +84,14 @@ fn map_keyring(e: keyring::Error) -> Error {
         keyring::Error::NoStorageAccess(_) => Error::NoKeyStore,
         // On Linux keyring's secret_service.rs `decode_error` (lines 581-591)
         // maps only Locked, NoResult and Prompt to NoStorageAccess; every
-        // other failure, including no D-Bus or no Secret Service daemon
-        // running, becomes PlatformFailure (via `platform_failure`, lines
-        // 594-596). The usual cause there is no key store, so say so.
+        // other failure becomes PlatformFailure (`platform_failure`, lines
+        // 594-596), including a missing D-Bus or Secret Service, which
+        // surfaces from `SecretService::connect` (line 144). Only those
+        // missing-store cases mean "no key store"; see `secret_service_missing`.
         #[cfg(target_os = "linux")]
-        keyring::Error::PlatformFailure(_) => Error::NoKeyStore,
+        keyring::Error::PlatformFailure(inner) if secret_service_missing(&inner.to_string()) => {
+            Error::NoKeyStore
+        }
         other => Error::Keychain(other.to_string()),
     }
 }
@@ -176,8 +203,13 @@ impl SessionStore {
     /// [`Error::Keychain`] if it refuses the write.
     pub fn save<T: Serialize>(&self, session: &T) -> Result<()> {
         // serde_json's error text describes the shape, never the values.
-        let json = serde_json::to_string(session)
-            .map_err(|e| Error::Keychain(format!("The session could not be encoded: {e}")))?;
+        // Encoding errors can quote a map key, so the text is not included.
+        let json = serde_json::to_string(session).map_err(|e| {
+            Error::Keychain(format!(
+                "The session could not be encoded ({:?})",
+                e.classify()
+            ))
+        })?;
         self.backend.set(&self.service, &self.account, &json)
     }
 
@@ -187,16 +219,22 @@ impl SessionStore {
     /// [`Error::SessionExpired`] if none is saved,
     /// [`Error::NoKeyStore`] or [`Error::Keychain`] if the key store cannot
     /// be read, and [`Error::Keychain`] if the item is not the expected
-    /// shape (the message never includes the item).
+    /// shape (the message holds only the error category and position, never
+    /// any of the item).
     pub fn load<T: DeserializeOwned>(&self) -> Result<T> {
         let json = self
             .backend
             .get(&self.service, &self.account)?
             .ok_or(Error::SessionExpired)?;
-        // serde_json's error names the position and expected type, not the input.
+        // Never put serde_json's own text in the message: a type error
+        // quotes the offending value (`invalid type: string "..."`), and the
+        // value is a secret. The category and position are safe.
         serde_json::from_str(&json).map_err(|e| {
             Error::Keychain(format!(
-                "The saved session is not in the expected shape: {e}"
+                "The saved session is not in the expected shape ({:?} error at line {}, column {})",
+                e.classify(),
+                e.line(),
+                e.column()
             ))
         })
     }
@@ -210,7 +248,9 @@ impl SessionStore {
         self.backend.delete(&self.service, &self.account)
     }
 
-    /// Whether a session is saved, without returning it.
+    /// Whether a session is saved. This reads the item from the key store
+    /// (keyring 3.6.3 has no metadata-only check), so it may trigger a
+    /// key-store prompt, but it does not return the item.
     ///
     /// # Errors
     /// [`Error::NoKeyStore`] or [`Error::Keychain`] if the key store cannot
@@ -279,30 +319,83 @@ impl Cookie {
     }
 }
 
+/// The host of `url`, if `url` is strictly simple; otherwise `None`.
+///
+/// Fails closed so the kit and an HTTP client (WHATWG rules: `\\` also ends
+/// the host, `@` starts a host after userinfo) can never read different
+/// hosts from one URL. Accepts only an `http://` or `https://` scheme
+/// (any case), no userinfo, no backslash, whitespace, control or non-ASCII
+/// characters, a host of `[A-Za-z0-9.-]` that is not empty and does not
+/// start or end with a dot, and an optional all-digit `:port`. IP literals in
+/// brackets are refused. The bool is true for https.
+fn simple_url_host(url: &str) -> Option<(bool, &str)> {
+    if !url.is_ascii()
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c == '\\' || c.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let host_ok = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    host_ok.then_some((https, host))
+}
+
+/// Whether `text` is safe inside a `Cookie` header: no `;` or `,` (which
+/// would add or split cookies) and no control character (which would inject
+/// a header line).
+fn header_safe(text: &str) -> bool {
+    !text.chars().any(|c| c == ';' || c == ',' || c.is_control())
+}
+
 /// Builds the value of a `Cookie` request header for `url`, or `None` if no
 /// cookie applies.
 ///
 /// A cookie is included when its domain matches the URL's host, it has not
-/// expired at `now_unix`, and it is not secure-only on a plain `http` URL.
-/// Cookie paths are not checked: the captured cookies are for the app's own
-/// hosts. Returns `None` for a URL that is not `http` or `https`.
+/// expired at `now_unix`, it is not secure-only on a plain `http` URL, and
+/// its name and value are safe in a header (a cookie with `;`, `,` or a
+/// control character in either is skipped). Cookie paths are not checked:
+/// the captured cookies are for the app's own hosts.
+///
+/// Returns `None` unless the URL is strictly simple: see the rules on
+/// `simple_url_host`. Anything odd (userinfo, a backslash, an IP literal,
+/// non-ASCII) gets no cookies rather than a guess.
 #[must_use]
 pub fn cookie_header(cookies: &[Cookie], url: &str, now_unix: f64) -> Option<String> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else {
-        (false, url.strip_prefix("http://")?)
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // Drop any user info and port; an IPv6 literal is not a cookie host.
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = host_port.split(':').next().unwrap_or_default();
-    if host.is_empty() {
-        return None;
-    }
+    let (https, host) = simple_url_host(url)?;
     let pairs: Vec<String> = cookies
         .iter()
-        .filter(|c| c.matches_host(host) && !c.is_expired(now_unix) && (https || !c.secure))
+        .filter(|c| {
+            !c.name.is_empty()
+                && header_safe(&c.name)
+                && header_safe(&c.value)
+                && c.matches_host(host)
+                && !c.is_expired(now_unix)
+                && (https || !c.secure)
+        })
         .map(|c| format!("{}={}", c.name, c.value))
         .collect();
     (!pairs.is_empty()).then(|| pairs.join("; "))
@@ -423,6 +516,44 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_typed_field_does_not_leak_into_the_error() -> Result<()> {
+        let mem = MemoryStore::default();
+        mem.set(
+            "mytool",
+            "acct",
+            r#"{"user": "u", "cookies": "TOPSECRET-FAKE"}"#,
+        )?;
+        let shown = store(&mem)
+            .load::<Demo>()
+            .err()
+            .map(|e| format!("{e} {e:?}"))
+            .unwrap_or_default();
+        assert!(shown.contains("not in the expected shape"));
+        assert!(!shown.contains("TOPSECRET-FAKE"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_secret_service_texts_are_recognised_and_others_are_not() {
+        assert!(secret_service_missing(
+            "No DBus session or Secret Service provider found"
+        ));
+        assert!(secret_service_missing(
+            "DBus error: The name org.freedesktop.secrets was not provided by any .service files"
+        ));
+        assert!(secret_service_missing(
+            "Failed to connect to socket /run/user/1000/bus: No such file or directory"
+        ));
+        assert!(secret_service_missing(
+            "Unable to autolaunch a dbus-daemon without a $DISPLAY for X11"
+        ));
+        assert!(!secret_service_missing("Crypto error: bad padding"));
+        assert!(!secret_service_missing(
+            "Secrets must have MIME type text/plain"
+        ));
+    }
+
+    #[test]
     fn account_defaults_and_can_be_overridden() {
         assert_eq!(account_from(None), "browser-session");
         assert_eq!(account_from(Some("")), "browser-session");
@@ -500,6 +631,74 @@ mod tests {
         assert_eq!(cookie_header(&jar, "https://nope.net/", 100.0), None);
         assert_eq!(cookie_header(&jar, "ftp://example.com/", 100.0), None);
         assert_eq!(cookie_header(&jar, "https://", 100.0), None);
+    }
+
+    fn jar() -> Vec<Cookie> {
+        vec![cookie(".example.com"), cookie("app.example.com")]
+    }
+
+    #[test]
+    fn urls_that_an_http_client_could_read_differently_get_no_cookies() {
+        let j = jar();
+        // Backslash: reqwest connects to evil.com here.
+        assert_eq!(
+            cookie_header(&j, r"https://evil.com\@app.example.com/x", 0.0),
+            None
+        );
+        assert_eq!(
+            cookie_header(&j, "https://user@app.example.com/", 0.0),
+            None
+        );
+        assert_eq!(
+            cookie_header(&j, "https://evil.com@app.example.com/", 0.0),
+            None
+        );
+        assert_eq!(cookie_header(&j, "https://app.example.com /x", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://app.example.com/\tx", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://app.exämple.com/", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://[::1]/", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://[::1]:8080/", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://.example.com/", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://app.example.com./", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://app.example.com:/", 0.0), None);
+        assert_eq!(cookie_header(&j, "https://app.example.com:80a/", 0.0), None);
+        assert_eq!(cookie_header(&j, "ftp://app.example.com/", 0.0), None);
+        assert_eq!(cookie_header(&j, "app.example.com/", 0.0), None);
+    }
+
+    #[test]
+    fn a_normal_url_with_a_port_and_any_scheme_case_gets_cookies() {
+        let j = jar();
+        let want = Some("sid=FAKE-VALUE-123; sid=FAKE-VALUE-123");
+        assert_eq!(
+            cookie_header(&j, "HTTPS://app.example.com:8443/a?b=c#d", 0.0).as_deref(),
+            want
+        );
+        assert_eq!(
+            cookie_header(&j, "http://app.example.com:80", 0.0).as_deref(),
+            want
+        );
+    }
+
+    #[test]
+    fn cookies_that_could_inject_into_the_header_are_skipped() {
+        let mut bad_value = cookie(".example.com");
+        bad_value.value = "a; admin=1".into();
+        let mut bad_comma = cookie(".example.com");
+        bad_comma.value = "a,b".into();
+        let mut bad_crlf = cookie(".example.com");
+        bad_crlf.value = "a\r\nX-Evil: 1".into();
+        let mut bad_name = cookie(".example.com");
+        bad_name.name = "n;x".into();
+        let mut empty_name = cookie(".example.com");
+        empty_name.name = String::new();
+        let mut good = cookie(".example.com");
+        good.name = "good".into();
+        let jar = [bad_value, bad_comma, bad_crlf, bad_name, empty_name, good];
+        assert_eq!(
+            cookie_header(&jar, "https://example.com/", 0.0).as_deref(),
+            Some("good=FAKE-VALUE-123")
+        );
     }
 
     #[test]
