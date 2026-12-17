@@ -41,7 +41,9 @@ pub struct Options {
     pub start_url: String,
     /// Where `index.json` and `index.md` are written.
     pub out_dir: PathBuf,
-    /// More origins that belong to the app.
+    /// More origins that belong to the app. Not needed to find an API on
+    /// another origin (JSON is recorded from every origin the pages call);
+    /// the command line no longer fills it.
     pub origins: Vec<String>,
     /// Path prefixes of sign-in pages (default `/login`), on top of the
     /// segment rule in `pattern::is_sign_in_path`.
@@ -229,7 +231,8 @@ where
             };
             let exploring = async {
                 if options.crawl {
-                    let end = crawl::run(&page, &config, &explored, &progress).await;
+                    let settled = async |p: &Page| recorder.sample_page(p).await;
+                    let end = crawl::run(&page, &config, &explored, &progress, &settled).await;
                     if end == crawl::CrawlEnd::NoSignIn {
                         let _ = finished.send(());
                     } else if options.keep_open && end != crawl::CrawlEnd::SessionEnded {
@@ -254,7 +257,10 @@ where
         Err(e) => Err(e),
     };
 
-    // Chrome closes on every path, before the index is judged.
+    // One last look at storage and cookies while Chrome is still open (a
+    // closed window gives nothing), then Chrome closes on every path, before
+    // the index is judged.
+    let _ = tokio::time::timeout(Duration::from_secs(10), recorder.sample(&browser)).await;
     let _ = browser.close().await;
     if tokio::time::timeout(EXIT_GRACE, browser.wait())
         .await

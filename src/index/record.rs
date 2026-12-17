@@ -4,21 +4,30 @@
 //! A [`Recorder`] listens to every page target, new tabs and pop-ups too. A
 //! CDP session keeps its events across navigations, so full page loads are
 //! seen as well as the requests a page makes while it loads: its `fetch` and
-//! `XHR` calls. For each request on an app origin it reads the method, URL,
-//! resource type, status and MIME type, and the names (never values) of its
-//! request headers, minus browser-standard ones (see [`header_names`]); for a JSON body it asks Chrome for
-//! the body once the request has finished, parses it, hands it to the builder
-//! (which reduces it to a layout at once) and drops it.
+//! `XHR` calls. For each request it reads the method, URL, resource type,
+//! status and MIME type, and the names of its request headers, minus
+//! browser-standard ones (see [`header_names`]). For a `fetch`/`XHR` it also
+//! hashes the values of those headers at once ([`header_values`]); the value
+//! is not kept. For a JSON body (or a body of another type that starts with
+//! `{` or `[` and parses), on any origin for `fetch`/`XHR` and on an app
+//! origin for the rest, it asks Chrome for the body once the request has
+//! finished, parses it, hands it to the builder (which reduces it to a layout
+//! and hashes its strings at once) and drops it.
 //!
-//! What it never reads, logs or stores: cookie, header or storage values,
-//! request bodies (Chrome sends them regardless; see [`network_enable`]) and
-//! page text. A server-rendered page's HTML body is read only to reduce it to a
-//! layout (see [`super::html`]) and is dropped at once. The one script it runs in a page reads DOM
-//! structure only (see [`LANDMARK_SCRIPT`]).
+//! Values are read in memory only, to hash them (see [`super::sources`]):
+//! header values in [`header_values`], cookie values in
+//! [`Recorder::sample`], storage values in [`Recorder::sample_page`] (which
+//! runs [`STORAGE_SCRIPT`]). It never stores, logs or `Debug`-prints one. It
+//! never reads request bodies (Chrome sends them regardless; see
+//! [`network_enable`]) or page text. A server-rendered page's HTML body is
+//! read only to reduce it to a layout (see [`super::html`]) and is dropped at
+//! once. The other script it runs in a page reads DOM structure only (see
+//! [`LANDMARK_SCRIPT`]).
 //!
 //! A closed window shows up as the browser having no pages left (or the
 //! browser connection gone); see [`Recorder::record`].
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,12 +39,14 @@ use chromiumoxide::Page;
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::network::{
     EnableParams, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
-    EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, ResourceType,
+    EventRequestWillBeSent, EventResponseReceived, GetCookiesParams, GetResponseBodyParams,
+    ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::EventLoadEventFired;
 use futures::future::{Either, select};
 use futures::{Stream, StreamExt};
 
+use super::sources::{self, HeaderHash};
 use super::{Index, IndexBuilder, pattern};
 use crate::error::{Error, Result};
 
@@ -98,6 +109,28 @@ pub const LANDMARK_SCRIPT: &str = r#"(function () {
   return JSON.stringify(out);
 })()"#;
 
+/// The script that reads browser storage: `[area, key, value]` for each entry
+/// of `localStorage` and `sessionStorage` of the page's own origin, as a JSON
+/// string. The values are the one thing in this module that is read from a
+/// page; Rust hashes them at once (see [`super::sources`]) and drops them. It
+/// reads no cookie and no DOM.
+pub const STORAGE_SCRIPT: &str = r#"(function () {
+  var out = [];
+  ['localStorage', 'sessionStorage'].forEach(function (area) {
+    try {
+      var store = window[area];
+      for (var i = 0; i < store.length && out.length < 500; i++) {
+        var key = store.key(i);
+        var value = store.getItem(key);
+        if (key !== null && value !== null && value.length <= 200000) {
+          out.push([area, key, value]);
+        }
+      }
+    } catch (e) {}
+  });
+  return JSON.stringify(out);
+})()"#;
+
 const LANDMARK_TAGS: [&str; 5] = ["header", "nav", "main", "aside", "footer"];
 const LANDMARK_ROLES: [&str; 4] = ["banner", "navigation", "main", "contentinfo"];
 
@@ -135,6 +168,8 @@ struct Shared {
     builder: Mutex<IndexBuilder>,
     app_origins: HashSet<String>,
     sign_in_paths: Vec<String>,
+    /// The run's hasher, the builder's own (see [`super::sources`]).
+    hasher: RandomState,
     read: AtomicU64,
     failed: AtomicU64,
 }
@@ -162,6 +197,8 @@ struct Pending {
     mime: Option<String>,
     /// Request header names only; see [`header_names`].
     header_names: Vec<String>,
+    /// The hashed values of a `fetch`/`XHR`'s headers; see [`header_values`].
+    header_hashes: Vec<HeaderHash>,
     /// The encoded length from a `loadingFinished` that arrived before the
     /// response did.
     finished_early: Option<f64>,
@@ -190,9 +227,11 @@ impl Recorder {
             .filter_map(|o| pattern::parse(o))
             .map(|p| p.origin)
             .collect();
+        let builder = IndexBuilder::new(app_origins, sign_in_paths.clone());
         Self {
             shared: Arc::new(Shared {
-                builder: Mutex::new(IndexBuilder::new(app_origins, sign_in_paths.clone())),
+                hasher: builder.hasher(),
+                builder: Mutex::new(builder),
                 app_origins: origins,
                 sign_in_paths,
                 read: AtomicU64::new(0),
@@ -334,6 +373,24 @@ impl Recorder {
         reason
     }
 
+    /// Reads the browser storage of one page (if it is on an app origin) and
+    /// the app's cookies, for [`super::sources`]. Called after a page has
+    /// settled. Values are hashed and dropped; see [`STORAGE_SCRIPT`].
+    pub async fn sample_page(&self, page: &Page) {
+        sample_page(&self.shared, page).await;
+    }
+
+    /// [`Recorder::sample_page`] for every page of `browser`, once at the end.
+    /// A browser that is already gone gives nothing.
+    pub async fn sample(&self, browser: &Browser) {
+        let Ok(pages) = browser.pages().await else {
+            return;
+        };
+        for page in &pages {
+            sample_page(&self.shared, page).await;
+        }
+    }
+
     /// Stops listening and returns the index and what was counted.
     pub fn finish(&self) -> (Index, Counts) {
         for task in lock(&self.tasks).drain(..) {
@@ -417,7 +474,10 @@ async fn watch(shared: Arc<Shared>, page: Page, mut events: impl Stream<Item = E
             }
             Event::Loaded => {
                 let (shared, page) = (Arc::clone(&shared), page.clone());
-                tokio::spawn(async move { landmarks(&shared, &page).await });
+                tokio::spawn(async move {
+                    landmarks(&shared, &page).await;
+                    sample_page(&shared, &page).await;
+                });
             }
         }
     }
@@ -454,6 +514,7 @@ fn on_will(
                     status: u16::try_from(redirect.status).ok(),
                     mime: Some(redirect.mime_type.clone()),
                     header_names: Vec::new(),
+                    header_hashes: Vec::new(),
                     finished_early: None,
                     received: 0,
                     seq: 0,
@@ -482,6 +543,11 @@ fn on_will(
             status: None,
             mime: None,
             header_names: header_names(ev.request.headers.inner()),
+            header_hashes: if matches!(ev.r#type, Some(ResourceType::Fetch | ResourceType::Xhr)) {
+                header_values(&shared.hasher, ev.request.headers.inner())
+            } else {
+                Vec::new()
+            },
             finished_early: None,
             received: 0,
             seq: *seq,
@@ -564,27 +630,38 @@ async fn on_finished(
         }
         return;
     }
-    let json_body = app
-        && p.mime.as_deref().is_some_and(is_json_mime)
-        && p.status
-            .is_some_and(|s| (200..300).contains(&s) && s != 204);
-    if !json_body {
+    // A JSON body is read on an app origin, and on any origin for a `fetch`
+    // or `XHR`. A `fetch`/`XHR` that does not say it is JSON is read too (not
+    // for images, media or fonts), and kept only if it looks like JSON.
+    let says_json = p.mime.as_deref().is_some_and(is_json_mime);
+    let fetched = matches!(p.resource_type.as_str(), "Fetch" | "XHR");
+    let sniff = fetched && !says_json && p.mime.as_deref().is_none_or(may_hold_json);
+    if !ok || !((app && says_json) || (fetched && says_json) || sniff) {
         emit(shared, p, None);
         return;
     }
     // Too large: skipped before Chrome is asked for the body.
     if encoded_len >= MAX_BODY as f64 || p.received >= MAX_BODY as u64 {
-        shared.failed.fetch_add(1, Ordering::Relaxed);
+        if says_json {
+            shared.failed.fetch_add(1, Ordering::Relaxed);
+        }
         emit(shared, p, None);
         return;
     }
-    match fetch_json(page, id).await {
+    let value = fetch_body(page, id)
+        .await
+        .filter(|bytes| says_json || looks_like_json(bytes))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    match value {
         Some(value) => {
             shared.read.fetch_add(1, Ordering::Relaxed);
             emit(shared, p, Some(&value));
         }
         None => {
-            shared.failed.fetch_add(1, Ordering::Relaxed);
+            // A sniffed body that was not JSON is not a failure.
+            if says_json {
+                shared.failed.fetch_add(1, Ordering::Relaxed);
+            }
             emit(shared, p, None);
         }
     }
@@ -603,9 +680,9 @@ fn emit(shared: &Shared, p: Pending, json: Option<&serde_json::Value>) {
         p.mime.as_deref().filter(|m| !m.is_empty()),
         json,
     );
-    shared
-        .builder()
-        .request_headers(&p.method, &p.url, &p.header_names);
+    let mut builder = shared.builder();
+    builder.request_headers(&p.method, &p.url, &p.header_names);
+    builder.explain_headers(&p.method, &p.url, &p.header_hashes);
 }
 
 /// The names of a request's headers worth recording, from the `Headers`
@@ -617,15 +694,26 @@ pub fn header_names(headers: &serde_json::Value) -> Vec<String> {
     let Some(object) = headers.as_object() else {
         return Vec::new();
     };
-    let mut names: Vec<String> = object
-        .keys()
-        .map(|k| k.to_ascii_lowercase())
-        .filter(|n| super::header_name_ok(n))
-        .filter(|n| !n.starts_with("sec-") && !STANDARD_HEADERS.contains(&n.as_str()))
-        .collect();
+    let mut names: Vec<String> = object.keys().filter_map(|k| kept_header_name(k)).collect();
     names.sort();
     names.dedup();
     names
+}
+
+/// The lower-cased name if it is one [`header_names`] records.
+fn kept_header_name(key: &str) -> Option<String> {
+    let name = key.to_ascii_lowercase();
+    (super::header_name_ok(&name)
+        && !name.starts_with("sec-")
+        && !STANDARD_HEADERS.contains(&name.as_str()))
+    .then_some(name)
+}
+
+/// The values of the headers [`header_names`] records, hashed at once (see
+/// [`super::sources::header_hashes`]): a value is read here, in memory, and
+/// dropped; only the name, the hash and the scheme word (`Bearer`) come out.
+pub fn header_values(hasher: &RandomState, headers: &serde_json::Value) -> Vec<HeaderHash> {
+    sources::header_hashes(hasher, headers, kept_header_name)
 }
 
 /// `application/json` or `.../x+json`.
@@ -639,10 +727,20 @@ fn is_json_mime(mime: &str) -> bool {
     mime == "application/json" || mime.ends_with("+json")
 }
 
-/// The parsed JSON body of a finished request, or `None` if it could not be
-/// fetched, was too large or did not parse. The body is not logged.
-async fn fetch_json(page: &Page, id: &str) -> Option<serde_json::Value> {
-    serde_json::from_slice(&fetch_body(page, id).await?).ok()
+/// Whether a body of this MIME type may hold JSON: not an image, video, audio
+/// or font.
+fn may_hold_json(mime: &str) -> bool {
+    let mime = mime.trim().to_ascii_lowercase();
+    !["image/", "video/", "audio/", "font/"]
+        .iter()
+        .any(|p| mime.starts_with(p))
+}
+
+/// Whether the first byte that is not white space is `{` or `[`.
+fn looks_like_json(body: &[u8]) -> bool {
+    body.iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| matches!(b, b'{' | b'['))
 }
 
 /// `text/html`, with or without parameters.
@@ -699,6 +797,45 @@ async fn landmarks(shared: &Shared, page: &Page) {
     shared.builder().landmarks(&url, selectors);
 }
 
+/// Runs [`STORAGE_SCRIPT`] on a page that is on an app origin and reads the
+/// app's cookies, for [`super::sources`]. Every value is hashed by the builder
+/// and dropped with the vectors holding it at the end of this function.
+async fn sample_page(shared: &Shared, page: &Page) {
+    let Ok(Some(url)) = page.url().await else {
+        return;
+    };
+    if !shared.is_app(&url) {
+        return;
+    }
+    if let Ok(result) = page.evaluate(STORAGE_SCRIPT).await
+        && let Ok(raw) = result.into_value::<String>()
+    {
+        // The page may have navigated while the script ran: what it saw then
+        // belongs to another page, or to another origin. Drop it.
+        let same = matches!(page.url().await, Ok(Some(after)) if after == url);
+        if same && let Ok(entries) = serde_json::from_str::<Vec<(String, String, String)>>(&raw) {
+            shared.builder().storage(
+                entries
+                    .iter()
+                    .map(|(area, key, value)| (area.as_str(), key.as_str(), value.as_str())),
+            );
+        }
+    }
+    let origins: Vec<String> = shared.app_origins.iter().cloned().collect();
+    if let Ok(reply) = page
+        .execute(GetCookiesParams::builder().urls(origins).build())
+        .await
+    {
+        shared.builder().cookies(
+            reply
+                .result
+                .cookies
+                .iter()
+                .map(|c| (c.name.as_str(), c.value.as_str())),
+        );
+    }
+}
+
 /// Checks the script's output: a JSON array of strings, keeping only the
 /// forms the script is meant to give (a landmark tag, a landmark role
 /// attribute, or `#id` with a plain id). Anything else is dropped, so the
@@ -744,6 +881,7 @@ pub(super) fn landmark_ok(s: &str) -> bool {
 #[allow(clippy::unwrap_used)] // tests may panic; the crate denies it elsewhere
 mod tests {
     use super::*;
+    use std::hash::BuildHasher;
 
     #[test]
     fn the_script_reads_structure_only() {
@@ -788,6 +926,57 @@ mod tests {
         assert!(landmark_selectors("{\"a\":1}").is_empty());
         assert!(landmark_selectors("[1,2]").is_empty());
         assert_eq!(landmark_selectors("[\"main\",\"main\"]"), vec!["main"]);
+    }
+
+    #[test]
+    fn the_storage_script_reads_storage_only() {
+        for banned in [
+            "cookie",
+            "innerText",
+            "textContent",
+            "querySelector",
+            "fetch",
+        ] {
+            assert!(
+                !STORAGE_SCRIPT.contains(banned),
+                "the storage script mentions {banned}"
+            );
+        }
+        assert!(STORAGE_SCRIPT.contains("localStorage"));
+        assert!(STORAGE_SCRIPT.contains("sessionStorage"));
+        assert!(STORAGE_SCRIPT.contains("JSON.stringify"));
+    }
+
+    #[test]
+    fn header_values_come_out_as_hashes_without_the_value() {
+        let hasher = RandomState::new();
+        let headers = serde_json::json!({
+            "Authorization": "Bearer zq-token-secret-456",
+            "X-Gateway-Key": "zq-gateway-key-123",
+            "Accept": "application/json",
+            "Cookie": "sid=zq-cookie-value-111",
+            "User-Agent": "zq-agent-string-1",
+        });
+        let hashes = header_values(&hasher, &headers);
+        let names: Vec<&str> = hashes.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&"authorization") && names.contains(&"x-gateway-key"));
+        let auth = hashes.iter().find(|h| h.name == "authorization").unwrap();
+        assert_eq!(auth.scheme, Some("Bearer"));
+        assert_eq!(auth.hash, hasher.hash_one("zq-token-secret-456"));
+    }
+
+    #[test]
+    fn bodies_that_look_like_json_are_sniffed() {
+        assert!(looks_like_json(b"  \n{\"a\":1}"));
+        assert!(looks_like_json(b"[1]"));
+        assert!(!looks_like_json(b"<html>"));
+        assert!(!looks_like_json(b"hello {"));
+        assert!(!looks_like_json(b"   "));
+        assert!(may_hold_json("text/plain"));
+        assert!(may_hold_json(""));
+        assert!(!may_hold_json("image/png"));
+        assert!(!may_hold_json("Font/woff2"));
     }
 
     #[test]

@@ -111,7 +111,7 @@ fn query_values_are_kept_only_when_safe_and_capped_at_ten() {
 }
 
 #[test]
-fn other_origins_keep_only_a_count() {
+fn other_origins_are_counted_and_only_their_json_is_recorded() {
     let mut b = builder();
     get(
         &mut b,
@@ -119,9 +119,26 @@ fn other_origins_keep_only_a_count() {
         Some(&json!({"id": 1, "name": "x"})),
     );
     get(&mut b, "https://cdn.example.com/c", None);
+    // JSON on a script or an image request is not an API call.
+    b.request(
+        "GET",
+        "https://cdn.example.com/s.js",
+        "Script",
+        200,
+        None,
+        Some(&json!({"a": 1})),
+    );
     b.document("https://auth.example.com/signin", 200);
     let idx = b.finish();
-    assert!(idx.endpoints.is_empty());
+    assert_eq!(idx.endpoints.len(), 1, "{:?}", idx.endpoints);
+    let e = &idx.endpoints[0];
+    assert_eq!(
+        (e.origin.as_str(), e.path.as_str()),
+        ("https://cdn.example.com", "/a/b")
+    );
+    assert!(e.shape.is_some());
+    assert_eq!(e.query[0].types, vec!["{str}"]);
+    assert!(e.query[0].values.is_empty());
     assert!(idx.pages.is_empty());
     assert_eq!(
         idx.other_origins,
@@ -132,12 +149,46 @@ fn other_origins_keep_only_a_count() {
             },
             OtherOrigin {
                 origin: "https://cdn.example.com".into(),
-                count: 2
+                count: 3
             },
         ]
     );
     let text = serde_json::to_string(&idx).expect("serializes");
-    assert!(!text.contains("/a/b"));
+    assert!(!text.contains("sk_live_ABC123xyz"));
+    assert!(!text.contains("s.js"));
+}
+
+#[test]
+fn other_origin_endpoints_use_the_host_rule_and_are_capped_per_origin() {
+    let mut b = builder();
+    get(
+        &mut b,
+        "https://o123456.api.example.net/v1/items",
+        Some(&json!({"items": []})),
+    );
+    for i in 0..105 {
+        get(
+            &mut b,
+            &format!("https://api.example.org/{}", word(i)),
+            Some(&json!({"id": 1})),
+        );
+    }
+    // The app's own endpoints are not held to the cap.
+    for i in 0..105 {
+        get(
+            &mut b,
+            &format!("{APP}/{}", word(i)),
+            Some(&json!({"id": 1})),
+        );
+    }
+    let idx = b.finish();
+    let on = |o: &str| idx.endpoints.iter().filter(|e| e.origin == o).count();
+    assert_eq!(on("https://{n}.api.example.net"), 1);
+    assert_eq!(on("https://api.example.org"), 100);
+    assert_eq!(on(APP), 105);
+    assert_eq!(idx.dropped_other_endpoints, 5);
+    let json = serde_json::to_string(&idx).expect("serializes");
+    assert!(!json.contains("123456"));
 }
 
 #[test]
@@ -908,17 +959,25 @@ fn request_header_names_are_kept_capped_and_never_their_values() {
     let idx = b.finish();
     assert_eq!(idx.endpoints.len(), 1);
     assert_eq!(
-        idx.endpoints[0].request_headers,
+        idx.endpoints[0]
+            .request_headers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["accept", "authorization", "x-demo-token", "x-ok"]
     );
     let json = serde_json::to_string(&idx).expect("json");
     let md = idx.to_markdown();
     assert!(json.contains("\"request_headers\""), "{json}");
     assert!(md.contains("Request headers: `accept`, `authorization` (the app's scripts send this; the tool may need it), `x-demo-token` (the app's scripts send this; the tool may need it), `x-ok`"), "{md}");
-    assert!(md.contains("Request header names are recorded, never their values."));
+    assert!(md.contains(
+        "Header, cookie and storage values are read in memory only, to find where a header's value comes from; no value is stored."
+    ));
+    assert!(md.contains("JSON is recorded from every origin the app's pages call."));
     for text in [&json, &md] {
         assert!(!text.contains(secret));
-        assert!(!text.contains("user-agent") && !text.contains("cookie"));
+        assert!(!text.contains("user-agent") && !text.contains("`cookie`"));
+        assert!(!text.contains("\"cookie\""));
     }
 }
 
@@ -1062,4 +1121,128 @@ fn the_limits_say_what_the_crawl_follows_and_how_html_is_described() {
     )));
     let md = idx.to_markdown();
     assert!(md.contains("## Page layouts\n\nNone."), "{md}");
+}
+
+const API: &str = "http://localhost:4000";
+
+/// A builder fed with secrets the way the recorder does: a settings response,
+/// storage entries, a cookie and a request to the API on another origin.
+fn builder_with_secrets() -> IndexBuilder {
+    let mut b = builder();
+    get(
+        &mut b,
+        &format!("{APP}/settings.json"),
+        Some(&json!({"api": {"gatewayKey": "zq-gateway-key-123"}, "clientId": "demo-client"})),
+    );
+    b.storage([
+        (
+            "sessionStorage",
+            "00000000-1111-2222-3333-444444444444.abcd-login.example.com-accesstoken-demo-client-read",
+            r#"{"secret":"zq-token-secret-456","expiresOn":"1999999999"}"#,
+        ),
+        (
+            "sessionStorage",
+            "00000000-1111-2222-3333-444444444444.abcd-login.example.com-refreshtoken-demo-client",
+            r#"{"secret":"zq-refresh-789"}"#,
+        ),
+        ("localStorage", "plain-note", "zq-plain-value-000"),
+    ]);
+    b.cookies([("demo_sid", "zq-cookie-value-111")]);
+    let url = format!("{API}/api/v2/items");
+    b.request(
+        "GET",
+        &url,
+        "Fetch",
+        200,
+        Some("text/plain"),
+        Some(&json!([{"id": 1}])),
+    );
+    let headers = json!({
+        "Authorization": "Bearer zq-token-secret-456",
+        "X-Gateway-Key": "zq-gateway-key-123",
+        "X-Other": "zq-matches-nothing-1",
+        "Accept": "application/json",
+    });
+    b.request_headers("GET", &url, &record::header_names(&headers));
+    b.explain_headers("GET", &url, &record::header_values(&b.hasher(), &headers));
+    b
+}
+
+#[test]
+fn a_header_gets_the_source_of_its_value_and_no_value_is_written() {
+    let idx = builder_with_secrets().finish();
+    let items = idx
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/api/v2/items")
+        .expect("the other origin's endpoint");
+    assert_eq!(items.origin, API);
+    assert!(items.shape.is_some());
+    let auth = items.request_headers["authorization"]
+        .source
+        .as_ref()
+        .expect("auth");
+    assert_eq!(auth.kind, SourceKind::Storage);
+    assert_eq!(auth.area.as_deref(), Some("sessionStorage"));
+    assert_eq!(auth.path.as_deref(), Some("$.secret"));
+    assert_eq!(auth.scheme.as_deref(), Some("Bearer"));
+    assert!(auth.where_.contains("accesstoken"));
+    let key = items.request_headers["x-gateway-key"]
+        .source
+        .as_ref()
+        .expect("key");
+    assert_eq!(key.kind, SourceKind::Json);
+    assert_eq!(key.where_, format!("GET {APP}/settings.json"));
+    assert_eq!(key.path.as_deref(), Some("$.api.gatewayKey"));
+    assert_eq!(key.scheme, None);
+    assert_eq!(items.request_headers["x-other"].source, None);
+    assert!(
+        !items.request_headers.contains_key("accept")
+            || items.request_headers["accept"].source.is_none()
+    );
+
+    assert_eq!(idx.storage.len(), 3);
+    assert!(idx.storage.iter().any(|e| e.key.contains("refreshtoken")));
+    let json = serde_json::to_string_pretty(&idx).expect("json");
+    let md = idx.to_markdown();
+    assert!(
+        md.contains(
+            "- `authorization` \u{2190} \"Bearer \" + sessionStorage `{id}.abcd-login.example.com-accesstoken-{id}` field `secret`"
+        ),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!(
+            "- `x-gateway-key` \u{2190} json `GET {APP}/settings.json` field `api.gatewayKey`"
+        )),
+        "{md}"
+    );
+    assert!(md.contains("## Browser storage"));
+    for text in [&json, &md] {
+        for value in [
+            "zq-gateway-key-123",
+            "zq-token-secret-456",
+            "zq-refresh-789",
+            "zq-plain-value-000",
+            "zq-cookie-value-111",
+            "zq-matches-nothing-1",
+            "demo-client",
+            "00000000-1111",
+            "1999999999",
+        ] {
+            assert!(!text.contains(value), "{value} is in the index");
+        }
+    }
+}
+
+#[test]
+fn storage_layouts_show_in_the_markdown_with_shapes_only() {
+    let md = builder_with_secrets().finish().to_markdown();
+    assert!(
+        md.contains("- sessionStorage `{id}.abcd-login.example.com-refreshtoken-{id}`: `"),
+        "{md}"
+    );
+    assert!(md.contains("secret"), "{md}");
+    assert!(md.contains("expiresOn"), "{md}");
+    assert!(md.contains("- localStorage `plain-note`: `"), "{md}");
 }

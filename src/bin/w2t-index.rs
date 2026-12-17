@@ -34,8 +34,9 @@ struct Args {
     /// The folder to write index.json and index.md into.
     #[arg(long)]
     out: PathBuf,
-    /// Another origin that belongs to the app (repeatable).
-    #[arg(long = "origin")]
+    /// Not needed any more, and ignored: JSON is recorded from every origin
+    /// the app's pages call (repeatable, kept so old commands still run).
+    #[arg(long = "origin", hide_default_value = true)]
     origins: Vec<String>,
     /// A path prefix of a sign-in page (repeatable; default /login). Paths with
     /// a segment such as login, sso, saml, oauth, auth or x_auth count anyway.
@@ -74,7 +75,9 @@ impl Args {
 
     fn options(self) -> Options {
         let mut options = Options::new(self.url, self.out);
-        options.origins = self.origins;
+        // `--origin` is accepted and ignored: the API's origin is found from
+        // what the pages call.
+        let _ = self.origins;
         if !self.sign_in_paths.is_empty() {
             options.sign_in_paths = self.sign_in_paths;
         }
@@ -230,7 +233,7 @@ mod tests {
         ])
         .unwrap()
         .options();
-        assert_eq!(o.origins, vec!["http://b.example", "http://c.example"]);
+        assert!(o.origins.is_empty(), "--origin is accepted and ignored");
         assert_eq!(o.sign_in_paths, vec!["/signin", "/sso"]);
         assert_eq!(o.timeout, Duration::from_secs(300));
         assert_eq!(

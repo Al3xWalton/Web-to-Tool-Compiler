@@ -517,11 +517,14 @@ fn counts_line(pages: usize, kinds: usize) -> String {
 
 /// Waits for the sign-in (up to `config.wait`), then explores by following
 /// links in `page`. Updates `shared` as it goes and returns why it stopped.
+/// `settled` is called on each signed-in app page once it has settled (the
+/// recorder reads the page's browser storage then; this module reads none).
 pub async fn run(
     page: &Page,
     config: &Config,
     shared: &Mutex<State>,
     progress: &impl Fn(&str),
+    settled: &impl AsyncFn(&Page),
 ) -> CrawlEnd {
     let mut frontier = Frontier::new(&config.origins, config.sign_in_paths.clone());
     let Some(start) = wait_for_sign_in(page, &frontier, config.wait, progress).await else {
@@ -533,6 +536,7 @@ pub async fn run(
     };
     progress("Signed in. Exploring the app; leave the window alone until it says it has finished.");
     lock(shared).started = true;
+    settled(page).await;
 
     let max_pages = config.max_pages;
     let mut kinds: HashSet<String> = HashSet::new();
@@ -586,6 +590,7 @@ pub async fn run(
         }
         pages += 1;
         kinds.extend(Frontier::pattern_of(&url));
+        settled(page).await;
         if let Some(links) = page_links(page).await {
             for link in links {
                 frontier.offer(&link);

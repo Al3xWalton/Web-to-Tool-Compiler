@@ -1,0 +1,768 @@
+//! Where a request header's value comes from, found without keeping a value.
+//!
+//! A tool that must send `Authorization: Bearer <token>` or an API-gateway
+//! key needs to know where the page got it: a JSON path in a settings
+//! response, a cookie, or a browser-storage entry. This module answers that
+//! by **comparing hashes**.
+//!
+//! - **Raw values live only long enough to be hashed.** A header value, a JSON
+//!   string, a cookie value or a storage value is hashed to a `u64` with one
+//!   [`RandomState`] per run (its keys are random and never leave the
+//!   process, so a hash says nothing outside it) and dropped at once.
+//! - **Never stored, logged, `Debug`-printed or written.** [`Sources`] has no
+//!   `Debug`, and holds hashes, key patterns, JSON paths and shapes only.
+//! - **What the agent sees** is the match: a kind, where (a URL pattern, a
+//!   storage key pattern or a cookie name), a JSON path with array indices as
+//!   `[]`, and the scheme (`Bearer`) that was in front of the value.
+//!
+//! Names that could carry data (a storage key with ids in it, a cookie name)
+//! go through [`key_pattern`]; a JSON key that is not a plain field name
+//! becomes `{key}` in a path.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::shape::{self, Shape};
+
+/// A value shorter than this many characters is never compared: too short to
+/// be a token, and likely to match by chance.
+const MIN_LEN: usize = 8;
+/// Distinct hashed source values kept; more are counted.
+const MAX_HASHES: usize = 50_000;
+/// Descriptions kept per hash.
+const MAX_PER_HASH: usize = 6;
+/// Nodes of one JSON value visited.
+const MAX_NODES: usize = 20_000;
+/// Levels of JSON nesting read.
+const MAX_DEPTH: usize = 12;
+/// Header keys (method, pattern, name) explained at most.
+const MAX_EXPLAINED: usize = 20_000;
+/// Hashes kept per header key (the latest ones).
+const MAX_VALUES_PER_KEY: usize = 8;
+/// Storage entries listed; more are counted.
+const MAX_STORAGE: usize = 60;
+/// Storage entries past the cap that are remembered, to count them once.
+const MAX_STORAGE_OVERFLOW: usize = 1000;
+/// Characters of a key pattern.
+const MAX_KEY_PATTERN: usize = 120;
+/// Header names whose values are fixed vocabulary, never a secret, and would
+/// only match by chance (`application/json`).
+const SKIPPED_HEADERS: [&str; 2] = ["accept", "content-type"];
+/// Scheme words stripped from the front of a header value.
+const SCHEMES: [&str; 3] = ["Bearer", "Basic", "Token"];
+/// Words after which a storage key holds only identifiers.
+const TOKEN_KINDS: [&str; 4] = ["accesstoken", "refreshtoken", "idtoken", "token"];
+
+/// What kind of place a value was found in. The order is the priority when a
+/// header matches more than one: storage, then JSON, then cookie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// `localStorage` or `sessionStorage`.
+    Storage,
+    /// A string in a JSON response.
+    Json,
+    /// A cookie.
+    Cookie,
+}
+
+/// Where a header's value came from. Holds no value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Source {
+    /// The kind of place.
+    pub kind: SourceKind,
+    /// `localStorage` or `sessionStorage`, for storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// A storage key pattern, a `METHOD origin/path` pattern, or a cookie name.
+    #[serde(rename = "where")]
+    pub where_: String,
+    /// The JSON path (`$.api.gatewayKey`, array indices as `[]`; `$` for a
+    /// value that is not JSON), for storage and JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The scheme word that stood in front of the header value (`Bearer`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
+/// One browser-storage entry's layout: area, key pattern and value shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageEntry {
+    /// `localStorage` or `sessionStorage`.
+    pub area: String,
+    /// The key with ids replaced (see [`key_pattern`]).
+    pub key: String,
+    /// The shape of the value: the layout of its JSON, or `string`.
+    pub shape: Shape,
+}
+
+/// A request header value, hashed. The value itself is gone.
+pub struct HeaderHash {
+    /// The lower-case header name.
+    pub name: String,
+    /// The hash of the value without its scheme word.
+    pub hash: u64,
+    /// The scheme word that was in front of it.
+    pub scheme: Option<&'static str>,
+}
+
+/// Method, `origin/path` pattern, header name.
+type HeaderKey = (String, String, String);
+
+/// Hashes of candidate sources and of header values, and the matching.
+pub struct Sources {
+    hasher: RandomState,
+    by_hash: HashMap<u64, Vec<Source>>,
+    skipped: u64,
+    explained: BTreeMap<HeaderKey, Vec<(u64, Option<&'static str>)>>,
+    storage: BTreeMap<(String, String), Shape>,
+    storage_overflow: BTreeSet<(String, String)>,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sources {
+    /// Empty, with a fresh random hash key.
+    pub fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            by_hash: HashMap::new(),
+            skipped: 0,
+            explained: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            storage_overflow: BTreeSet::new(),
+        }
+    }
+
+    /// The run's hasher, for hashing a header value before the builder lock.
+    pub fn hasher(&self) -> RandomState {
+        self.hasher.clone()
+    }
+
+    /// Source values not kept because the cap on hashes was reached.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    fn note(&mut self, hash: u64, source: Source) {
+        if let Some(list) = self.by_hash.get_mut(&hash) {
+            if list.len() < MAX_PER_HASH && !list.contains(&source) {
+                list.push(source);
+            }
+        } else if self.by_hash.len() < MAX_HASHES {
+            self.by_hash.insert(hash, vec![source]);
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    fn note_str(&mut self, value: &str, source: impl FnOnce() -> Source) {
+        if value.chars().count() >= MIN_LEN {
+            let hash = self.hasher.hash_one(value);
+            self.note(hash, source());
+        }
+    }
+
+    /// The string leaves of a JSON response, from a request to `origin` +
+    /// `path` (already a pattern). The value is only read.
+    pub fn add_json(&mut self, method: &str, origin: &str, path: &str, json: &Value) {
+        let where_ = format!("{method} {origin}{path}");
+        for (json_path, leaf) in leaves(json) {
+            self.note_str(leaf, || Source {
+                kind: SourceKind::Json,
+                area: None,
+                where_: where_.clone(),
+                path: Some(json_path.clone()),
+                scheme: None,
+            });
+        }
+    }
+
+    /// A cookie of the app. The value is only hashed.
+    pub fn add_cookie(&mut self, name: &str, value: &str) {
+        self.note_str(value, || Source {
+            kind: SourceKind::Cookie,
+            area: None,
+            where_: key_pattern(name),
+            path: None,
+            scheme: None,
+        });
+    }
+
+    /// One browser-storage entry: its leaves are hashed with their paths (the
+    /// whole value if it is not a JSON object or array), and its layout is
+    /// kept. `area` must be `localStorage` or `sessionStorage`.
+    pub fn add_storage(&mut self, area: &str, key: &str, raw: &str) {
+        if area != "localStorage" && area != "sessionStorage" {
+            return;
+        }
+        let pattern = key_pattern(key);
+        let parsed = serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array());
+        let layout = match &parsed {
+            Some(value) => {
+                for (json_path, leaf) in leaves(value) {
+                    self.note_str(leaf, || Source {
+                        kind: SourceKind::Storage,
+                        area: Some(area.to_owned()),
+                        where_: pattern.clone(),
+                        path: Some(json_path.clone()),
+                        scheme: None,
+                    });
+                }
+                Shape::of(value)
+            }
+            None => {
+                self.note_str(raw, || Source {
+                    kind: SourceKind::Storage,
+                    area: Some(area.to_owned()),
+                    where_: pattern.clone(),
+                    path: Some("$".to_owned()),
+                    scheme: None,
+                });
+                Shape::String { format: None }
+            }
+        };
+        let id = (area.to_owned(), pattern);
+        if let Some(old) = self.storage.get_mut(&id) {
+            *old = shape::merge(old, &layout);
+        } else if self.storage.len() < MAX_STORAGE {
+            self.storage.insert(id, layout);
+        } else if self.storage_overflow.len() < MAX_STORAGE_OVERFLOW {
+            self.storage_overflow.insert(id);
+        }
+    }
+
+    /// Remembers the hashed header values of one request to a recorded
+    /// endpoint. `pattern` is `origin/path`.
+    pub fn add_headers(&mut self, method: &str, pattern: &str, headers: &[HeaderHash]) {
+        for h in headers {
+            let key = (method.to_owned(), pattern.to_owned(), h.name.clone());
+            if !self.explained.contains_key(&key) && self.explained.len() >= MAX_EXPLAINED {
+                continue;
+            }
+            let list = self.explained.entry(key).or_default();
+            let item = (h.hash, h.scheme);
+            if list.contains(&item) {
+                continue;
+            }
+            if list.len() >= MAX_VALUES_PER_KEY {
+                list.remove(0);
+            }
+            list.push(item);
+        }
+    }
+
+    /// Where the value of `header` on `method` `pattern` came from: the match
+    /// that is first by kind (storage, json, cookie), then by where and path.
+    pub fn explain(&self, method: &str, pattern: &str, header: &str) -> Option<Source> {
+        let key = (method.to_owned(), pattern.to_owned(), header.to_owned());
+        let mut best: Option<Source> = None;
+        for (hash, scheme) in self.explained.get(&key)? {
+            for found in self.by_hash.get(hash).into_iter().flatten() {
+                let mut found = found.clone();
+                found.scheme = scheme.map(str::to_owned);
+                if best.as_ref().is_none_or(|b| found < *b) {
+                    best = Some(found);
+                }
+            }
+        }
+        best
+    }
+
+    /// The storage layouts, in area and key order, and how many more entries
+    /// there were past the cap.
+    pub fn layouts(&self) -> (Vec<StorageEntry>, u64) {
+        let list = self
+            .storage
+            .iter()
+            .map(|((area, key), shape)| StorageEntry {
+                area: area.clone(),
+                key: key.clone(),
+                shape: shape.clone(),
+            })
+            .collect();
+        (list, self.storage_overflow.len() as u64)
+    }
+}
+
+/// Hashes the values of a request's headers. `keep` says which names are
+/// recorded (it returns the lower-case name). The values are read here, hashed
+/// and not kept: only the name, the hash and the scheme word come out.
+pub fn header_hashes(
+    hasher: &RandomState,
+    headers: &Value,
+    keep: impl Fn(&str) -> Option<String>,
+) -> Vec<HeaderHash> {
+    let Some(object) = headers.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, value) in object {
+        let Some(name) = keep(name) else { continue };
+        if SKIPPED_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let (scheme, rest) = split_scheme(value);
+        if rest.chars().count() >= MIN_LEN {
+            out.push(HeaderHash {
+                name,
+                hash: hasher.hash_one(rest),
+                scheme,
+            });
+        }
+    }
+    out
+}
+
+/// A leading `Bearer `, `Basic ` or `Token ` (any case) split from the rest.
+pub fn split_scheme(value: &str) -> (Option<&'static str>, &str) {
+    if let Some((word, rest)) = value.split_once(' ') {
+        for scheme in SCHEMES {
+            if word.eq_ignore_ascii_case(scheme) {
+                return (Some(scheme), rest.trim_start());
+            }
+        }
+    }
+    (None, value)
+}
+
+/// Every string leaf of `value` with its path: `$` then `.key` for an object
+/// field whose name is a plain field name (`.{key}` otherwise) and `[]` for
+/// an array element. Bounded in depth and number of nodes.
+fn leaves(value: &Value) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    let mut budget = MAX_NODES;
+    let mut path = String::from("$");
+    walk(value, &mut path, 0, &mut budget, &mut out);
+    out
+}
+
+fn walk<'a>(
+    value: &'a Value,
+    path: &mut String,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<(String, &'a str)>,
+) {
+    if *budget == 0 || depth > MAX_DEPTH {
+        return;
+    }
+    *budget -= 1;
+    let len = path.len();
+    match value {
+        Value::String(s) => out.push((path.clone(), s.as_str())),
+        Value::Array(items) => {
+            path.push_str("[]");
+            for item in items {
+                walk(item, path, depth + 1, budget, out);
+                path.truncate(len + 2);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                path.push('.');
+                if shape::key_is_safe(key) {
+                    path.push_str(key);
+                } else {
+                    path.push_str("{key}");
+                }
+                walk(item, path, depth + 1, budget, out);
+                path.truncate(len);
+            }
+        }
+        _ => {}
+    }
+    path.truncate(len);
+}
+
+/// A storage key or cookie name that can be written down. In this order:
+/// an e-mail address becomes `{id}`; so does a GUID, then a run of 16 or more
+/// letters and digits; a run of digits becomes `{n}`; after a token-kind word
+/// (`accesstoken`, `refreshtoken`, `idtoken`, `token`) the rest of the key is
+/// only identifiers and becomes `{id}`; the result is cut to 120 characters.
+pub fn key_pattern(key: &str) -> String {
+    let s = replace_emails(key);
+    let s = replace_guids(&s);
+    let s = replace_runs(&s);
+    let s = cut_after_token_kind(&s);
+    s.chars().take(MAX_KEY_PATTERN).collect()
+}
+
+fn email_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '+' | '-')
+}
+
+fn replace_emails(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' {
+            while out.chars().last().is_some_and(email_char) {
+                out.pop();
+            }
+            while chars.next_if(|n| email_char(*n)).is_some() {}
+            out.push_str("{id}");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn replace_guids(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if let Some(window) = s.get(i..i + 36)
+            && super::pattern::is_uuid(window)
+        {
+            out.push_str("{id}");
+            i += 36;
+            continue;
+        }
+        let Some(c) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Runs of 16 or more letters and digits become `{id}`, then runs of ASCII
+/// digits `{n}`.
+fn replace_runs(s: &str) -> String {
+    let mut long = String::new();
+    let mut run = String::new();
+    for c in s.chars().chain(std::iter::once('\0')) {
+        if c.is_alphanumeric() {
+            run.push(c);
+            continue;
+        }
+        if run.chars().count() >= 16 {
+            long.push_str("{id}");
+        } else {
+            long.push_str(&run);
+        }
+        run.clear();
+        if c != '\0' {
+            long.push(c);
+        }
+    }
+    let mut out = String::new();
+    let mut in_digits = false;
+    for c in long.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                out.push_str("{n}");
+            }
+            in_digits = true;
+        } else {
+            in_digits = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn separator(c: char) -> bool {
+    matches!(c, '-' | '.' | '_' | ':' | '/' | '|' | ',' | ';' | ' ')
+}
+
+fn cut_after_token_kind(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for word in TOKEN_KINDS {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(word) {
+            let start = from + at;
+            let end = start + word.len();
+            let before = lower[..start].chars().last().is_none_or(separator);
+            let after = lower[end..].chars().next();
+            if before && after.is_none_or(separator) {
+                // Keep the separator after the word.
+                let keep = end + after.map_or(0, char::len_utf8);
+                best = Some(best.map_or(keep, |b| b.min(keep)));
+                break;
+            }
+            from = end;
+        }
+    }
+    match best {
+        Some(keep) if keep < s.len() => format!("{}{{id}}", &s[..keep]),
+        _ => s.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // tests may panic; the crate denies it elsewhere
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn header(sources: &mut Sources, method: &str, pattern: &str, name: &str, value: &str) {
+        let mut headers = serde_json::Map::new();
+        headers.insert(name.to_owned(), json!(value));
+        let headers = Value::Object(headers);
+        let hashes = header_hashes(&sources.hasher(), &headers, |n| {
+            Some(n.to_ascii_lowercase())
+        });
+        sources.add_headers(method, pattern, &hashes);
+    }
+
+    #[test]
+    fn key_patterns_hide_guids_long_runs_and_digits() {
+        assert_eq!(
+            key_pattern(
+                "00000000-1111-2222-3333-444444444444.abcd-login.example.com-accesstoken-demo-client-read"
+            ),
+            "{id}.abcd-login.example.com-accesstoken-{id}"
+        );
+        assert_eq!(
+            key_pattern(
+                "00000000-1111-2222-3333-444444444444.abcd-login.example.com-refreshtoken-demo-client"
+            ),
+            "{id}.abcd-login.example.com-refreshtoken-{id}"
+        );
+        assert_eq!(key_pattern("session-abcdefghijklmnop"), "session-{id}");
+        assert_eq!(
+            key_pattern("session-abcdefghijklmno"),
+            "session-abcdefghijklmno"
+        );
+        assert_eq!(key_pattern("cache-12345-v2"), "cache-{n}-v{n}");
+        assert_eq!(
+            key_pattern("user:jane.doe@example.com:prefs"),
+            "user:{id}:prefs"
+        );
+        assert_eq!(key_pattern("theme"), "theme");
+        assert_eq!(key_pattern("tokenizer-config"), "tokenizer-config");
+        assert_eq!(key_pattern("auth-token"), "auth-token");
+        assert_eq!(key_pattern("auth-token-abc"), "auth-token-{id}");
+        assert_eq!(key_pattern(&"a-".repeat(100)).chars().count(), 120);
+        // Nothing value-like survives, whatever the key.
+        let nasty = format!("{}{}", "Z9".repeat(20), "0123456789");
+        assert!(!key_pattern(&nasty).contains("Z9Z9"));
+    }
+
+    #[test]
+    fn schemes_are_stripped_and_remembered() {
+        assert_eq!(
+            split_scheme("Bearer abcdefghij"),
+            (Some("Bearer"), "abcdefghij")
+        );
+        assert_eq!(
+            split_scheme("bearer   abcdefghij"),
+            (Some("Bearer"), "abcdefghij")
+        );
+        assert_eq!(
+            split_scheme("BASIC dXNlcjpwYXNz"),
+            (Some("Basic"), "dXNlcjpwYXNz")
+        );
+        assert_eq!(
+            split_scheme("Token abcdefghij"),
+            (Some("Token"), "abcdefghij")
+        );
+        assert_eq!(split_scheme("Bearerabcdefghij"), (None, "Bearerabcdefghij"));
+        assert_eq!(
+            split_scheme("Digest abcdefghij"),
+            (None, "Digest abcdefghij")
+        );
+        let h = header_hashes(
+            &RandomState::new(),
+            &json!({"authorization": "Bearer short", "x-key": "12345678", "x-n": 5}),
+            |n| Some(n.to_owned()),
+        );
+        assert_eq!(h.len(), 1, "a value under 8 characters is not hashed");
+        assert_eq!(h[0].name, "x-key");
+    }
+
+    #[test]
+    fn json_leaves_have_paths_with_array_indices_as_brackets() {
+        let v = json!({
+            "api": {"gatewayKey": "zq-gateway-key-123", "short": "abc"},
+            "items": [{"token": "zq-token-in-list-1"}, {"token": "zq-token-in-list-2"}],
+            "a b": "zq-odd-key-value-1",
+            "n": 12345678
+        });
+        let paths: Vec<String> = leaves(&v).into_iter().map(|(p, _)| p).collect();
+        assert!(paths.contains(&"$.api.gatewayKey".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"$.items[].token".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"$.{key}".to_owned()), "{paths:?}");
+        assert_eq!(
+            leaves(&json!("zq-bare-string")),
+            vec![("$".to_owned(), "zq-bare-string")]
+        );
+    }
+
+    #[test]
+    fn a_header_is_explained_by_the_first_kind_that_matches() {
+        let mut s = Sources::new();
+        let token = "zq-token-secret-456";
+        s.add_cookie("sid", token);
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/settings",
+            &json!({"k": token}),
+        );
+        s.add_storage(
+            "sessionStorage",
+            "00000000-1111-2222-3333-444444444444.x-accesstoken-abc",
+            &json!({"secret": token, "expiresOn": "1999999999"}).to_string(),
+        );
+        header(
+            &mut s,
+            "GET",
+            "https://b.example/api",
+            "authorization",
+            &format!("Bearer {token}"),
+        );
+        let got = s
+            .explain("GET", "https://b.example/api", "authorization")
+            .unwrap();
+        assert_eq!(got.kind, SourceKind::Storage);
+        assert_eq!(got.area.as_deref(), Some("sessionStorage"));
+        assert_eq!(got.where_, "{id}.x-accesstoken-{id}");
+        assert_eq!(got.path.as_deref(), Some("$.secret"));
+        assert_eq!(got.scheme.as_deref(), Some("Bearer"));
+
+        // Without the storage entry, JSON beats the cookie.
+        let mut s = Sources::new();
+        s.add_cookie("sid", token);
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/settings",
+            &json!({"k": token}),
+        );
+        header(&mut s, "GET", "https://b.example/api", "x-key", token);
+        let got = s.explain("GET", "https://b.example/api", "x-key").unwrap();
+        assert_eq!(got.kind, SourceKind::Json);
+        assert_eq!(got.where_, "GET https://a.example/settings");
+        assert_eq!(got.path.as_deref(), Some("$.k"));
+        assert_eq!(got.scheme, None);
+
+        // Only a cookie left.
+        let mut s = Sources::new();
+        s.add_cookie("sid", token);
+        header(&mut s, "GET", "https://b.example/api", "x-key", token);
+        assert_eq!(
+            s.explain("GET", "https://b.example/api", "x-key")
+                .unwrap()
+                .kind,
+            SourceKind::Cookie
+        );
+    }
+
+    #[test]
+    fn a_header_with_no_match_gets_nothing() {
+        let mut s = Sources::new();
+        s.add_cookie("sid", "some-cookie-value");
+        header(
+            &mut s,
+            "GET",
+            "https://b.example/api",
+            "x-key",
+            "a-value-nobody-has",
+        );
+        assert_eq!(s.explain("GET", "https://b.example/api", "x-key"), None);
+        // Another endpoint or name has nothing either.
+        assert_eq!(s.explain("POST", "https://b.example/api", "x-key"), None);
+        assert_eq!(s.explain("GET", "https://b.example/api", "x-other"), None);
+    }
+
+    #[test]
+    fn storage_layouts_are_capped_and_hold_shapes_not_values() {
+        let mut s = Sources::new();
+        s.add_storage("localStorage", "plain", "just a string value");
+        s.add_storage(
+            "localStorage",
+            "obj",
+            &json!({"secret": "zq-never-shown-1", "n": 1}).to_string(),
+        );
+        s.add_storage("cookies", "ignored", "x");
+        for i in 0u8..70 {
+            let key = format!(
+                "k{}{}",
+                char::from(b'a' + i / 26),
+                char::from(b'a' + i % 26)
+            );
+            s.add_storage("sessionStorage", &key, "{}");
+        }
+        let (list, more) = s.layouts();
+        assert_eq!(list.len(), 60);
+        assert_eq!(more, 12);
+        let text = serde_json::to_string(&list).unwrap();
+        assert!(!text.contains("zq-never-shown-1") && !text.contains("just a string"));
+        assert!(text.contains("secret"));
+        let plain = list.iter().find(|e| e.key == "plain").unwrap();
+        assert_eq!(plain.shape, Shape::String { format: None });
+    }
+
+    #[test]
+    fn no_value_is_in_what_the_sources_write() {
+        let secrets = [
+            "zq-gateway-key-123",
+            "zq-token-secret-456",
+            "zq-refresh-789",
+        ];
+        let mut s = Sources::new();
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/settings",
+            &json!({"api": {"gatewayKey": secrets[0]}}),
+        );
+        s.add_storage(
+            "sessionStorage",
+            "a-accesstoken-demo",
+            &json!({"secret": secrets[1]}).to_string(),
+        );
+        s.add_storage(
+            "sessionStorage",
+            "a-refreshtoken-demo",
+            &json!({"secret": secrets[2]}).to_string(),
+        );
+        s.add_cookie("sid", secrets[0]);
+        header(
+            &mut s,
+            "GET",
+            "https://b.example/api",
+            "x-gateway-key",
+            secrets[0],
+        );
+        header(
+            &mut s,
+            "GET",
+            "https://b.example/api",
+            "authorization",
+            &format!("Bearer {}", secrets[1]),
+        );
+        let mut text = serde_json::to_string(&s.layouts().0).unwrap();
+        text.push_str(
+            &serde_json::to_string(&s.explain("GET", "https://b.example/api", "x-gateway-key"))
+                .unwrap(),
+        );
+        text.push_str(
+            &serde_json::to_string(&s.explain("GET", "https://b.example/api", "authorization"))
+                .unwrap(),
+        );
+        for secret in secrets {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}

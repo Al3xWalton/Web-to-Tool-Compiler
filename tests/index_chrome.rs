@@ -100,7 +100,7 @@ fn assert_index(index: &Index, base: &str) {
         "an array of objects: {shape}"
     );
     assert!(
-        list.request_headers.contains(&"x-demo-token".to_owned()),
+        list.request_headers.contains_key("x-demo-token"),
         "request headers: {:?}",
         list.request_headers
     );
@@ -146,6 +146,12 @@ fn assert_no_values(dir: &Path) {
             "sid-",
             "zq-secret-header-123",
             "zq-secret-cell-123",
+            "zq-gateway-key-123",
+            "zq-token-secret-456",
+            "zq-refresh-789",
+            "demo-client",
+            "00000000-1111",
+            "1999999999",
             "First note",
             "Second note",
             "u12345",
@@ -348,6 +354,69 @@ async fn sign_in_only(page: &Page) -> TestResult {
     Ok(())
 }
 
+/// The token app: the API on `localhost` (a second origin, answered as
+/// `text/plain`) was indexed with a shape, and each header says where its
+/// value came from, with no value in the files.
+fn assert_value_sources(json: &serde_json::Value, out: &Path, base: &str) -> TestResult {
+    let port = base.rsplit(':').next().ok_or("no port")?;
+    let api = format!("http://localhost:{port}");
+    let items = json["endpoints"]
+        .as_array()
+        .and_then(|all| {
+            all.iter().find(|e| {
+                e["method"] == "GET" && e["path"] == "/api/v2/items" && e["origin"] == api.as_str()
+            })
+        })
+        .ok_or_else(|| format!("no GET {api}/api/v2/items: {}", json["endpoints"]))?;
+    assert!(
+        items["shape"].is_object(),
+        "a text/plain body was shaped: {items}"
+    );
+    assert_eq!(items["content_types"], serde_json::json!(["text/plain"]));
+    let auth = &items["request_headers"]["authorization"]["source"];
+    assert_eq!(auth["kind"], "storage", "{items}");
+    assert_eq!(auth["area"], "sessionStorage", "{items}");
+    assert_eq!(auth["scheme"], "Bearer", "{items}");
+    assert_eq!(auth["path"], "$.secret", "{items}");
+    assert!(
+        auth["where"]
+            .as_str()
+            .is_some_and(|w| w.contains("accesstoken")),
+        "{items}"
+    );
+    let key = &items["request_headers"]["x-gateway-key"]["source"];
+    assert_eq!(key["kind"], "json", "{items}");
+    assert_eq!(key["where"], format!("GET {base}/settings.json"), "{items}");
+    assert_eq!(key["path"], "$.api.gatewayKey", "{items}");
+    assert!(key.get("scheme").is_none(), "{items}");
+    // The layouts of the two storage entries, never their values.
+    let storage = json["storage"].as_array().ok_or("no storage list")?;
+    for kind in ["accesstoken", "refreshtoken"] {
+        let entry = storage
+            .iter()
+            .find(|e| {
+                e["area"] == "sessionStorage" && e["key"].as_str().is_some_and(|k| k.contains(kind))
+            })
+            .ok_or_else(|| format!("no {kind} entry: {storage:?}"))?;
+        assert!(entry["shape"].to_string().contains("secret"), "{entry}");
+    }
+    let md = std::fs::read_to_string(out.join("index.md"))?;
+    assert!(md.contains("## Browser storage"), "{md}");
+    let line = md
+        .lines()
+        .find(|l| l.starts_with("- `authorization` \u{2190} "))
+        .ok_or_else(|| format!("no authorization source line: {md}"))?;
+    eprintln!("sample: {line}");
+    for l in md.lines().filter(|l| {
+        l.starts_with("- `x-gateway-key` \u{2190} ")
+            || l.starts_with("- sessionStorage `")
+            || l.starts_with("- localStorage `")
+    }) {
+        eprintln!("sample: {l}");
+    }
+    Ok(())
+}
+
 /// After the exploring, nothing a crawler must not touch was touched, the
 /// index holds the reads and no value, and nothing is left behind.
 fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResult {
@@ -380,13 +449,12 @@ fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResul
     let list = endpoint("/api/notes").expect("GET /api/notes was found by exploring");
     assert!(list["count"].as_u64() >= Some(1), "{list}");
     assert!(
-        list["request_headers"]
-            .as_array()
-            .is_some_and(|h| h.iter().any(|n| n == "x-demo-token")),
+        list["request_headers"]["x-demo-token"].is_object(),
         "{list}"
     );
     let one = endpoint("/api/notes/{id}").expect("GET /api/notes/{id} was found by exploring");
     assert!(one["count"].as_u64() >= Some(3), "one note per link: {one}");
+    assert_value_sources(&json, out, base)?;
     // The page's HTML was reduced to a layout, with labels and types only.
     let layout = json["page_shapes"]
         .as_array()
@@ -484,9 +552,10 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     assert_eq!(crawl.stopped_because, CrawlEnd::QueueEmpty, "{crawl:?}");
     // /notes, /settings (a password field does not end the exploring),
     // /overview/ (reached only through a data-page-url button), /people/<user>
-    // (reached only through a button on /overview/), and one page per note.
-    assert_eq!(crawl.pages_visited, 7, "{crawl:?}");
-    assert_eq!(crawl.kinds, 5, "{crawl:?}");
+    // (reached only through a button on /overview/), /app/ (the token app),
+    // and one page per note.
+    assert_eq!(crawl.pages_visited, 8, "{crawl:?}");
+    assert_eq!(crawl.kinds, 6, "{crawl:?}");
     assert!(crawl.skipped_unsafe >= 4, "{crawl:?}");
 
     // The messages say what happens and never show a link.
@@ -509,7 +578,7 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
     assert_eq!(json["crawl"]["stopped_because"], "queue_empty");
-    assert_eq!(json["crawl"]["pages_visited"], 7);
+    assert_eq!(json["crawl"]["pages_visited"], 8);
 
     app.stop();
     std::fs::remove_dir_all(&dir)?;

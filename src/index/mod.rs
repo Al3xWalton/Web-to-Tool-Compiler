@@ -6,8 +6,13 @@
 //! body is reduced to a [`Shape`] the moment it is handed to
 //! [`IndexBuilder::request`] and the body is not kept; query values and path
 //! ids become placeholders (see [`pattern`]); requests to origins other than
-//! the app's are only counted. So the agent that reads `index.json` and
-//! `index.md` cannot see a secret or the user's data.
+//! the app's are counted, and only their fetch/XHR JSON is recorded. So the
+//! agent that reads `index.json` and `index.md` cannot see a secret or the
+//! user's data.
+//!
+//! One thing reads values, in memory only: [`sources`] hashes header, cookie,
+//! storage and JSON values to find where a header's value comes from, and
+//! keeps only the match.
 //!
 //! A server-rendered page is reduced the same way, to tables, lists and
 //! headings with short plain labels only (see [`html`]).
@@ -22,6 +27,7 @@ pub mod html;
 pub mod pattern;
 pub mod record;
 pub mod shape;
+pub mod sources;
 
 pub use flow::{Options, Summary, run};
 
@@ -34,6 +40,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use shape::Shape;
+pub use sources::{HeaderHash, Source, SourceKind, Sources, StorageEntry};
 
 use crate::error::{Error, Result};
 
@@ -58,6 +65,9 @@ const MAX_LANDMARKS_PER_PAGE: usize = 100;
 /// Most other origins listed; requests to the rest are counted in
 /// `dropped_other_origins`.
 const MAX_OTHER_ORIGINS: usize = 50;
+/// Most JSON endpoints kept for one origin that is not the app's; more are
+/// counted in `dropped_other_endpoints`.
+const MAX_OTHER_ENDPOINTS: usize = 100;
 /// Keys that make an object look like a person or account.
 const NAME_KEYS: [&str; 9] = [
     "name",
@@ -72,15 +82,16 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 11] = [
+pub const LIMITS: [&str; 12] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
-    "Request header names are recorded, never their values.",
+    "Header, cookie and storage values are read in memory only, to find where a header's value comes from; no value is stored.",
     "Only what was visited: an endpoint that was not requested is not listed.",
     "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
     "Exploration follows links and data-* page addresses only; anything reachable only through a script or a form is missed, and the agent reports it.",
     "HTML pages are described by structure and short plain labels only; other text is recorded as a type.",
     "Page layouts list which element and attribute hold each page address (its pattern, never the value).",
-    "Requests to origins other than the app's are counted, nothing more.",
+    "JSON is recorded from every origin the app's pages call.",
+    "Pages and non-JSON requests of other origins are only counted.",
     "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",
     "Query values are kept only as short lowercase words, never for keys that can carry text or a secret.",
     "While Chrome is open, other programs on this computer can reach it; close it when done.",
@@ -119,16 +130,26 @@ pub struct Endpoint {
     /// The merged layout of its JSON responses, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
-    /// Names (never values) of the request headers the app's own requests
-    /// sent, sorted, at most 20; browser-standard ones are left out.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub request_headers: Vec<String>,
+    /// The request headers the page's scripts sent, by name, at most 20;
+    /// browser-standard ones are left out. Each says where its value came
+    /// from, if that was found (never the value).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, HeaderInfo>,
     /// How many times a header name beyond the cap was seen (not distinct names).
     #[serde(skip_serializing_if = "is_zero")]
     pub request_headers_more: u64,
     /// The page pattern open when it was first seen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_page: Option<String>,
+}
+
+/// What is known about one request header, besides its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HeaderInfo {
+    /// Where its value came from: a JSON path in a response, a cookie or a
+    /// browser-storage entry. Absent when nothing matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 impl Endpoint {
@@ -227,6 +248,12 @@ pub struct Index {
     pub dropped_other_origins: u64,
     /// Requests lost because too many were in flight at once.
     pub dropped_requests: u64,
+    /// JSON endpoints of other origins not kept because of the cap per origin.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped_other_endpoints: u64,
+    /// Values not compared because too many were seen.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped_source_values: u64,
     /// Page layouts not kept because the layout cap was reached.
     #[serde(skip_serializing_if = "is_zero")]
     pub dropped_page_shapes: u64,
@@ -241,8 +268,15 @@ pub struct Index {
     /// Selectors on most signed-in pages (80% or more) and on no sign-in
     /// page, highest share first, then plainest.
     pub selectors: Vec<SelectorShare>,
-    /// Requests to other origins, counted only.
+    /// Requests to other origins, counted. Their JSON endpoints are in
+    /// `endpoints`.
     pub other_origins: Vec<OtherOrigin>,
+    /// The browser storage seen on the app's pages: area, key pattern and the
+    /// shape of the value (never the value).
+    pub storage: Vec<StorageEntry>,
+    /// Storage entries past the cap of 60.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub storage_more: u64,
     /// What the exploration did; absent when it was not run (`--no-crawl`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crawl: Option<crawl::Crawl>,
@@ -297,6 +331,8 @@ pub struct IndexBuilder {
     dropped_landmarks: u64,
     dropped_other: u64,
     dropped_requests: u64,
+    dropped_other_endpoints: u64,
+    sources: Sources,
     first: Option<u64>,
     last: Option<u64>,
 }
@@ -327,6 +363,8 @@ impl IndexBuilder {
             dropped_landmarks: 0,
             dropped_other: 0,
             dropped_requests: 0,
+            dropped_other_endpoints: 0,
+            sources: Sources::new(),
             first: None,
             last: None,
         }
@@ -354,6 +392,36 @@ impl IndexBuilder {
             return;
         }
         *self.other.entry(shown).or_default() += 1;
+    }
+
+    /// The run's hasher, for hashing values before the builder is locked.
+    pub fn hasher(&self) -> std::collections::hash_map::RandomState {
+        self.sources.hasher()
+    }
+
+    /// The origin an endpoint is listed under: the app's as it is, any other
+    /// with the host-label rule of [`other_origin`].
+    fn endpoint_origin(&self, origin: &str) -> String {
+        if self.app_origins.contains(origin) {
+            origin.to_owned()
+        } else {
+            other_origin(origin)
+        }
+    }
+
+    /// The endpoint key of a request, as [`IndexBuilder::request`] makes it.
+    fn endpoint_key(&self, method: &str, url: &str) -> Option<EndpointKey> {
+        let parsed = pattern::parse(url)?;
+        let method = clean_method(method)?;
+        let mut keys: Vec<String> = parsed.query.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        Some((
+            method,
+            self.endpoint_origin(&parsed.origin),
+            parsed.path,
+            keys,
+        ))
     }
 
     /// Notes requests the recorder lost before they finished (too many in
@@ -388,8 +456,11 @@ impl IndexBuilder {
         self.current_page = Some(page);
     }
 
-    /// One request. `json` is reduced to a layout at once and not kept.
-    /// Requests to other origins keep only the origin's count.
+    /// One request. `json` is reduced to a layout at once and not kept (its
+    /// strings are hashed for [`sources`], never stored). A request to
+    /// another origin is counted; it is recorded as an endpoint only when it
+    /// is a `Fetch` or `XHR` with a JSON body, at most 100 endpoints per
+    /// origin.
     pub fn request(
         &mut self,
         method: &str,
@@ -404,9 +475,12 @@ impl IndexBuilder {
             self.skipped += 1;
             return;
         };
-        if !self.app_origins.contains(&parsed.origin) {
+        let app = self.app_origins.contains(&parsed.origin);
+        if !app {
             self.count_other(&parsed.origin);
-            return;
+            if json.is_none() || !matches!(resource_type, "Fetch" | "XHR") {
+                return;
+            }
         }
         let Some(method) = clean_method(method) else {
             self.skipped += 1;
@@ -415,10 +489,22 @@ impl IndexBuilder {
         let mut keys: Vec<String> = parsed.query.iter().map(|(k, _)| k.clone()).collect();
         keys.sort();
         keys.dedup();
-        let key = (method, parsed.origin.clone(), parsed.path.clone(), keys);
-        if !self.endpoints.contains_key(&key) && self.endpoints.len() >= MAX_ENDPOINTS {
-            self.dropped += 1;
-            return;
+        let origin = self.endpoint_origin(&parsed.origin);
+        let key = (method.clone(), origin.clone(), parsed.path.clone(), keys);
+        if !self.endpoints.contains_key(&key) {
+            if self.endpoints.len() >= MAX_ENDPOINTS {
+                self.dropped += 1;
+                return;
+            }
+            if !app
+                && self.endpoints.keys().filter(|k| k.1 == origin).count() >= MAX_OTHER_ENDPOINTS
+            {
+                self.dropped_other_endpoints += 1;
+                return;
+            }
+        }
+        if let Some(value) = json {
+            self.sources.add_json(&method, &origin, &parsed.path, value);
         }
         let first_page = self.current_page.clone();
         let acc = self.endpoints.entry(key).or_insert_with(|| {
@@ -512,19 +598,10 @@ impl IndexBuilder {
     /// `names` come from [`record::header_names`]; each is checked again here
     /// ([`header_name_ok`]). A request to an unknown endpoint is ignored.
     pub fn request_headers(&mut self, method: &str, url: &str, names: &[String]) {
-        let Some(parsed) = pattern::parse(url) else {
+        let Some(key) = self.endpoint_key(method, url) else {
             return;
         };
-        let Some(method) = clean_method(method) else {
-            return;
-        };
-        let mut keys: Vec<String> = parsed.query.iter().map(|(k, _)| k.clone()).collect();
-        keys.sort();
-        keys.dedup();
-        let Some(acc) = self
-            .endpoints
-            .get_mut(&(method, parsed.origin, parsed.path, keys))
-        else {
+        let Some(acc) = self.endpoints.get_mut(&key) else {
             return;
         };
         for name in names.iter().filter(|n| header_name_ok(n)) {
@@ -536,6 +613,34 @@ impl IndexBuilder {
             } else {
                 acc.headers_more += 1;
             }
+        }
+    }
+
+    /// The hashed header values of a request already given to
+    /// [`IndexBuilder::request`], for finding where each value comes from. A
+    /// request to an unknown endpoint is ignored.
+    pub fn explain_headers(&mut self, method: &str, url: &str, headers: &[HeaderHash]) {
+        let Some(key) = self.endpoint_key(method, url) else {
+            return;
+        };
+        if self.endpoints.contains_key(&key) {
+            let pattern = format!("{}{}", key.1, key.2);
+            self.sources.add_headers(&key.0, &pattern, headers);
+        }
+    }
+
+    /// Cookies of the app, read in memory only: hashed, never kept.
+    pub fn cookies<'a>(&mut self, cookies: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        for (name, value) in cookies {
+            self.sources.add_cookie(name, value);
+        }
+    }
+
+    /// Browser-storage entries `(area, key, value)` of a page of the app, read
+    /// in memory only: hashed, and kept as a key pattern and a shape.
+    pub fn storage<'a>(&mut self, entries: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+        for (area, key, value) in entries {
+            self.sources.add_storage(area, key, value);
         }
     }
 
@@ -576,6 +681,15 @@ impl IndexBuilder {
         let selectors = self.selector_candidates();
         let mut endpoints: Vec<Endpoint> = Vec::new();
         for ((method, origin, path, _), acc) in self.endpoints {
+            let pattern = format!("{origin}{path}");
+            let request_headers = acc
+                .headers
+                .iter()
+                .map(|name| {
+                    let source = self.sources.explain(&method, &pattern, name);
+                    (name.clone(), HeaderInfo { source })
+                })
+                .collect();
             let query = acc
                 .query_order
                 .iter()
@@ -600,7 +714,7 @@ impl IndexBuilder {
                 resource_types: acc.resource_types.into_iter().collect(),
                 content_types: acc.content_types.into_iter().collect(),
                 shape: acc.shape,
-                request_headers: acc.headers.into_iter().collect(),
+                request_headers,
                 request_headers_more: acc.headers_more,
                 first_page: acc.first_page,
             });
@@ -640,6 +754,7 @@ impl IndexBuilder {
                 sign_in: p.sign_in,
             })
             .collect();
+        let (storage, storage_more) = self.sources.layouts();
         Index {
             version: 1,
             limits: LIMITS.iter().map(|s| (*s).to_string()).collect(),
@@ -652,6 +767,8 @@ impl IndexBuilder {
             dropped_landmarks: self.dropped_landmarks,
             dropped_other_origins: self.dropped_other,
             dropped_requests: self.dropped_requests,
+            dropped_other_endpoints: self.dropped_other_endpoints,
+            dropped_source_values: self.sources.skipped(),
             dropped_page_shapes: self.dropped_page_shapes,
             pages,
             page_shapes: self
@@ -672,6 +789,8 @@ impl IndexBuilder {
                 .into_iter()
                 .map(|(origin, count)| OtherOrigin { origin, count })
                 .collect(),
+            storage,
+            storage_more,
             crawl: None,
         }
     }
@@ -885,6 +1004,14 @@ impl Index {
                 "Page layouts dropped past the layout cap",
                 self.dropped_page_shapes,
             ),
+            (
+                "JSON endpoints of other origins dropped past the cap per origin",
+                self.dropped_other_endpoints,
+            ),
+            (
+                "Values not compared for header sources (too many)",
+                self.dropped_source_values,
+            ),
         ] {
             if n > 0 {
                 md.push_str(&format!("- {what}: {n}\n"));
@@ -950,7 +1077,7 @@ impl Index {
             if !e.request_headers.is_empty() {
                 let list: Vec<String> = e
                     .request_headers
-                    .iter()
+                    .keys()
                     .map(|h| {
                         if token_like(h) {
                             format!("`{h}` (the app's scripts send this; the tool may need it)")
@@ -965,7 +1092,37 @@ impl Index {
                     String::new()
                 };
                 md.push_str(&format!("\nRequest headers: {}{more}\n", list.join(", ")));
+                let sourced: Vec<(&String, &Source)> = e
+                    .request_headers
+                    .iter()
+                    .filter_map(|(name, info)| Some((name, info.source.as_ref()?)))
+                    .collect();
+                if !sourced.is_empty() {
+                    md.push('\n');
+                }
+                for (name, source) in sourced {
+                    md.push_str(&format!("- `{name}` \u{2190} {}\n", source_text(source)));
+                }
             }
+        }
+
+        md.push_str("\n## Browser storage\n\n");
+        if self.storage.is_empty() {
+            md.push_str("None.\n");
+        }
+        for entry in &self.storage {
+            md.push_str(&format!(
+                "- {} `{}`: `{}`\n",
+                entry.area,
+                cell(&entry.key),
+                entry.shape.compact(SHAPE_CAP)
+            ));
+        }
+        if self.storage_more > 0 {
+            md.push_str(&format!(
+                "- ... and {} more entries past the cap\n",
+                self.storage_more
+            ));
         }
 
         md.push_str("\n## Page layouts\n");
@@ -1091,6 +1248,30 @@ fn other_origin(origin: &str) -> String {
         out.push_str(p);
     }
     out
+}
+
+/// `"Bearer " + sessionStorage `key` field `secret``, for `index.md`.
+fn source_text(s: &Source) -> String {
+    let mut text = String::new();
+    if let Some(scheme) = &s.scheme {
+        text.push_str(&format!("\"{scheme} \" + "));
+    }
+    let place = cell(&s.where_);
+    match (s.kind, &s.area) {
+        (SourceKind::Storage, Some(area)) => text.push_str(&format!("{area} `{place}`")),
+        (SourceKind::Storage, None) => text.push_str(&format!("storage `{place}`")),
+        (SourceKind::Json, _) => text.push_str(&format!("json `{place}`")),
+        (SourceKind::Cookie, _) => text.push_str(&format!("cookie `{place}`")),
+    }
+    let field = s
+        .path
+        .as_deref()
+        .and_then(|p| p.strip_prefix("$.").or_else(|| p.strip_prefix('$')))
+        .filter(|f| !f.is_empty());
+    if let Some(field) = field {
+        text.push_str(&format!(" field `{}`", cell(field)));
+    }
+    text
 }
 
 /// A table cell or code span can't hold `|` or a backtick.

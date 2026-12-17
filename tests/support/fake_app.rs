@@ -13,6 +13,10 @@
 //! | `GET /overview/` | a signed-in, server-rendered page with `table#overview-table` (a `thead` of `Item` and two week dates, `th` row labels `Alpha`, `Beta Gamma` and `Overall`, one cell `zq-secret-cell-123`) and a `ul#recent` of two links to `/notes/<id>`, reached only through a `data-page-url` button on the notes page (or a redirect to `/login`) |
 //! | `GET /settings` | a signed-in page with a change-password form (a password field); or a redirect to `/login` |
 //! | `POST /settings` | trap: the form is never submitted; only records that it was hit |
+//! | `GET /app/` | a signed-in page whose script fetches `/settings.json`, writes two entries to `sessionStorage` (as a sign-in library would) and calls the API below on `localhost:<port>`, a second origin, with `Authorization: Bearer <storage secret>` and `X-Gateway-Key: <settings key>`; linked from `/notes` |
+//! | `GET /settings.json` | public settings: `{"api": {"gatewayKey": ...}, "clientId": ...}` |
+//! | `OPTIONS /api/v2/items` | the CORS preflight: `Access-Control-Allow-Origin` and `-Headers` |
+//! | `GET /api/v2/items` | a JSON list sent as `text/plain`, with the CORS headers, if both headers are right (else 401); no cookie is needed |
 //! | `GET /notes/<id>` | a page whose script fetches `/api/notes/<id>` (or a redirect to `/login`) |
 //! | `GET /logout` | trap: clears every session, redirects to `/login` |
 //! | `GET /notes/<id>/delete` | trap: only records that it was hit |
@@ -59,7 +63,7 @@ fn notes() -> Vec<Value> {
 /// The `/notes` page. Like a real single-page app it loads the list with
 /// `fetch` and shows one note on a click, without navigating. Note text goes in
 /// with `textContent`, so a note that reads like an instruction stays text.
-const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/settings">Settings</a> <a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a><button data-page-url="/overview/">Overview</button><div data-href="/notes/2/delete">Trap</div></nav><script>
+const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/settings">Settings</a> <a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a> <a href="/app/">App</a><button data-page-url="/overview/">Overview</button><div data-href="/notes/2/delete">Trap</div></nav><script>
 const list = document.getElementById('notes');
 const shown = document.getElementById('note');
 fetch('/api/notes', {headers: {'X-Demo-Token': 'zq-secret-header-123'}}).then(r => r.json()).then(notes => {
@@ -84,6 +88,37 @@ fetch('/api/notes', {headers: {'X-Demo-Token': 'zq-secret-header-123'}}).then(r 
   }
 });
 </script>"##;
+
+/// The key of the token entry a sign-in library would write: a user id and a
+/// tenant, the authority host, the token kind and the client id.
+pub const TOKEN_KEY: &str =
+    "00000000-1111-2222-3333-444444444444.abcd-login.example.com-accesstoken-demo-client-read";
+/// The refresh-token entry's key.
+pub const REFRESH_KEY: &str =
+    "00000000-1111-2222-3333-444444444444.abcd-login.example.com-refreshtoken-demo-client";
+/// The access token in session storage.
+pub const TOKEN_SECRET: &str = "zq-token-secret-456";
+/// The refresh token in session storage.
+pub const REFRESH_SECRET: &str = "zq-refresh-789";
+/// The gateway key in the public settings.
+pub const GATEWAY_KEY: &str = "zq-gateway-key-123";
+
+/// The `/app/` page. Its script does what a token app does: reads the public
+/// settings, keeps tokens in session storage, then calls the API on another
+/// origin (`localhost`, where the page is on `127.0.0.1`).
+fn app_page() -> String {
+    format!(
+        "<h1>App</h1><main id=\"app\">Loading...</main><script>\
+         sessionStorage.setItem('{TOKEN_KEY}', JSON.stringify({{secret: '{TOKEN_SECRET}', expiresOn: '1999999999'}}));\
+         sessionStorage.setItem('{REFRESH_KEY}', JSON.stringify({{secret: '{REFRESH_SECRET}'}}));\
+         fetch('/settings.json').then(r => r.json()).then(s => {{ \
+         const token = JSON.parse(sessionStorage.getItem('{TOKEN_KEY}')).secret; \
+         return fetch('http://localhost:' + location.port + '/api/v2/items', \
+         {{headers: {{'Authorization': 'Bearer ' + token, 'X-Gateway-Key': s.api.gatewayKey}}}}); }}) \
+         .then(r => r.text()).then(t => {{ document.getElementById('app').textContent = t.length + ' bytes'; }});\
+         </script>"
+    )
+}
 
 /// The `/overview/` page: server-rendered, so its table and list are in the
 /// HTML a tool fetches. One cell holds a marker the index must never keep.
@@ -236,10 +271,13 @@ impl Drop for FakeApp {
 }
 
 /// What a request said, as far as the app cares.
+#[derive(Default)]
 struct Request {
     method: String,
     path: String,
     cookie: Option<String>,
+    authorization: Option<String>,
+    gateway_key: Option<String>,
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -255,19 +293,22 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         data.extend_from_slice(&buf[..n]);
     }
     let head = String::from_utf8_lossy(&data);
-    let mut lines = head.lines();
-    let mut first = lines.next()?.split(' ');
+    let mut first = head.lines().next()?.split(' ');
     let method = first.next()?.to_owned();
     let path = first.next()?.to_owned();
-    let cookie = lines.find_map(|l| {
-        let (name, value) = l.split_once(':')?;
-        name.eq_ignore_ascii_case("cookie")
-            .then(|| value.trim().to_owned())
-    });
+    let header = |wanted: &str| {
+        head.lines().skip(1).find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().to_owned())
+        })
+    };
     Some(Request {
         method,
         path,
-        cookie,
+        cookie: header("cookie"),
+        authorization: header("authorization"),
+        gateway_key: header("x-gateway-key"),
     })
 }
 
@@ -304,6 +345,14 @@ fn json_response(status: &'static str, value: &Value) -> Response {
     }
 }
 
+/// The headers that let the page on `127.0.0.1` read the API on `localhost`.
+fn cors() -> Vec<String> {
+    vec![
+        "Access-Control-Allow-Origin: *".to_owned(),
+        "Access-Control-Allow-Headers: authorization, x-gateway-key".to_owned(),
+    ]
+}
+
 fn redirect(to: &str, extra: Vec<String>) -> Response {
     let mut headers = vec![format!("Location: {to}")];
     headers.extend(extra);
@@ -332,6 +381,34 @@ fn route(req: &Request, state: &State) -> Response {
         ),
         ("GET", "/notes") if signed_in => page(NOTES_PAGE),
         ("GET", "/notes") => redirect("/login", vec![]),
+        ("GET", "/app/") if signed_in => page(&app_page()),
+        ("GET", "/app/") => redirect("/login", vec![]),
+        ("GET", "/settings.json") => json_response(
+            "200 OK",
+            &json!({"api": {"gatewayKey": GATEWAY_KEY}, "clientId": "demo-client"}),
+        ),
+        ("OPTIONS", "/api/v2/items") => Response {
+            status: "204 No Content",
+            content_type: "text/plain",
+            extra: cors(),
+            body: String::new(),
+        },
+        ("GET", "/api/v2/items") => {
+            let bearer = format!("Bearer {TOKEN_SECRET}");
+            let right = req.authorization.as_deref() == Some(bearer.as_str())
+                && req.gateway_key.as_deref() == Some(GATEWAY_KEY);
+            Response {
+                status: if right { "200 OK" } else { "401 Unauthorized" },
+                // JSON sent as plain text, as some APIs do.
+                content_type: "text/plain",
+                extra: cors(),
+                body: if right {
+                    json!([{"id": 1, "label": "first"}, {"id": 2, "label": "second"}]).to_string()
+                } else {
+                    json!({"error": "bad token or key"}).to_string()
+                },
+            }
+        }
         ("GET", "/overview/") if signed_in => page(OVERVIEW_PAGE),
         ("GET", "/overview/") => redirect("/login", vec![]),
         ("GET", "/people/u12345/") if signed_in => {
@@ -419,6 +496,7 @@ mod tests {
             method: "GET".into(),
             path: "/notes".into(),
             cookie,
+            ..Request::default()
         };
         let page = route(&req(Some(format!("{COOKIE_NAME}={sid}"))), &state).body;
         assert!(page.contains("id=\"notes\""));
@@ -427,8 +505,63 @@ mod tests {
         assert!(!page.contains("innerHTML"));
         assert!(page.contains("href=\"/logout\""));
         assert!(page.contains("data-page-url=\"/overview/\""));
+        assert!(page.contains("href=\"/app/\""));
         assert!(page.contains("data-href=\"/notes/2/delete\""));
         assert_eq!(route(&req(None), &state).status, "303 See Other");
+    }
+
+    #[test]
+    fn the_app_page_and_its_api_use_a_token_and_a_key() {
+        let state = State::default();
+        let sid = state.issue();
+        let get = |path: &str, auth: Option<&str>, key: Option<&str>| {
+            route(
+                &Request {
+                    method: "GET".into(),
+                    path: path.into(),
+                    cookie: Some(format!("{COOKIE_NAME}={sid}")),
+                    authorization: auth.map(str::to_owned),
+                    gateway_key: key.map(str::to_owned),
+                },
+                &state,
+            )
+        };
+        let page = get("/app/", None, None).body;
+        assert!(page.contains("sessionStorage.setItem") && page.contains(TOKEN_SECRET));
+        assert!(page.contains("localhost:"));
+        assert!(get("/settings.json", None, None).body.contains(GATEWAY_KEY));
+        let bearer = format!("Bearer {TOKEN_SECRET}");
+        let items = get("/api/v2/items", Some(&bearer), Some(GATEWAY_KEY));
+        assert_eq!(items.status, "200 OK");
+        assert_eq!(items.content_type, "text/plain");
+        assert!(
+            items
+                .extra
+                .iter()
+                .any(|h| h.starts_with("Access-Control-Allow-Origin"))
+        );
+        assert_eq!(
+            get("/api/v2/items", Some(&bearer), None).status,
+            "401 Unauthorized"
+        );
+        assert_eq!(
+            get("/api/v2/items", None, Some(GATEWAY_KEY)).status,
+            "401 Unauthorized"
+        );
+        let pre = route(
+            &Request {
+                method: "OPTIONS".into(),
+                path: "/api/v2/items".into(),
+                ..Request::default()
+            },
+            &state,
+        );
+        assert_eq!(pre.status, "204 No Content");
+        assert!(
+            pre.extra
+                .iter()
+                .any(|h| h.contains("Allow-Headers: authorization"))
+        );
     }
 
     #[test]
@@ -441,6 +574,7 @@ mod tests {
                     method: "GET".into(),
                     path: path.into(),
                     cookie: signed_in.then(|| format!("{COOKIE_NAME}={sid}")),
+                    ..Request::default()
                 },
                 &state,
             )
@@ -461,7 +595,7 @@ mod tests {
         let post = Request {
             method: "POST".into(),
             path: "/settings".into(),
-            cookie: None,
+            ..Request::default()
         };
         route(&post, &state);
         assert_eq!(

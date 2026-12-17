@@ -291,7 +291,7 @@ fn is_dictionary(values: &[&Shape]) -> bool {
 /// digits, so a key that is an id or a token in disguise is more likely to be
 /// caught. `.` and `-` are not allowed: `jane.doe` and `acme-corp` are names,
 /// where a field name is `snake_case` or `camelCase`.
-fn key_is_safe(k: &str) -> bool {
+pub(super) fn key_is_safe(k: &str) -> bool {
     let b = k.as_bytes();
     (1..=64).contains(&b.len())
         && (b[0].is_ascii_alphabetic() || b[0] == b'_')
