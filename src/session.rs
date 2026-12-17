@@ -401,6 +401,41 @@ pub fn cookie_header(cookies: &[Cookie], url: &str, now_unix: f64) -> Option<Str
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
+/// Test seam for other modules: a store backed by memory, so a test never
+/// touches the real key store.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{KeyStore, SessionStore};
+    use crate::error::{Error, Result};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Memory(Mutex<HashMap<(String, String), String>>);
+
+    impl KeyStore for Memory {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+            let map = self.0.lock().map_err(|_| Error::NoKeyStore)?;
+            Ok(map.get(&(service.into(), account.into())).cloned())
+        }
+        fn set(&self, service: &str, account: &str, value: &str) -> Result<()> {
+            let mut map = self.0.lock().map_err(|_| Error::NoKeyStore)?;
+            map.insert((service.into(), account.into()), value.into());
+            Ok(())
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<()> {
+            let mut map = self.0.lock().map_err(|_| Error::NoKeyStore)?;
+            map.remove(&(service.into(), account.into()));
+            Ok(())
+        }
+    }
+
+    /// An empty in-memory store for the tool called `tool`.
+    pub(crate) fn in_memory(tool: &str) -> SessionStore {
+        SessionStore::with_backend(tool, "test".into(), Box::new(Memory::default()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
