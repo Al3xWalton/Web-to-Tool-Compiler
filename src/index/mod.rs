@@ -961,10 +961,14 @@ impl Index {
     /// candidates and the other origins.
     pub fn to_markdown(&self) -> String {
         let mut md = String::from("# API index\n\n");
-        let origins: Vec<String> = self.app_origins.iter().map(|o| format!("`{o}`")).collect();
+        let origins: Vec<String> = self
+            .app_origins
+            .iter()
+            .map(|o| format!("`{}`", cell(o)))
+            .collect();
         md.push_str(&format!("- App origins: {}\n", origins.join(", ")));
         match (&self.first_seen, &self.last_seen) {
-            (Some(a), Some(b)) => md.push_str(&format!("- Window: {a} to {b}\n")),
+            (Some(a), Some(b)) => md.push_str(&format!("- Window: {} to {}\n", cell(a), cell(b))),
             _ => md.push_str("- Window: nothing was recorded\n"),
         }
         if self.pages.is_empty() {
@@ -973,7 +977,11 @@ impl Index {
             md.push_str("- Pages visited:\n");
             for p in &self.pages {
                 let note = if p.sign_in { ", sign-in" } else { "" };
-                md.push_str(&format!("  - `{}` ({}x{note})\n", p.pattern, p.count));
+                md.push_str(&format!(
+                    "  - `{}` ({}x{note})\n",
+                    cell(&p.pattern),
+                    p.count
+                ));
             }
         }
         if self.skipped_urls > 0 {
@@ -1028,7 +1036,7 @@ impl Index {
             ));
         }
         for l in &self.limits {
-            md.push_str(&format!("- {l}\n"));
+            md.push_str(&format!("- {}\n", cell(l)));
         }
 
         md.push_str("\n## Endpoints\n\n| Method | Pattern | Count | Statuses | Type |\n|---|---|---|---|---|\n");
@@ -1041,7 +1049,7 @@ impl Index {
             };
             md.push_str(&format!(
                 "| {} | `{}` | {} | {} | {} |\n",
-                e.method,
+                cell(&e.method),
                 cell(&e.display()),
                 e.count,
                 statuses.join(", "),
@@ -1057,29 +1065,34 @@ impl Index {
         {
             md.push_str(&format!(
                 "\n### {} `{}`\n\n",
-                e.method,
+                cell(&e.method),
                 cell(&format!("{}{}", e.origin, e.path))
             ));
             if let Some(page) = &e.first_page {
-                md.push_str(&format!("First seen on `{page}`.\n\n"));
+                md.push_str(&format!("First seen on `{}`.\n\n", cell(page)));
             }
             for q in &e.query {
                 let mut vals: Vec<String> = q.types.clone();
                 vals.extend(q.values.iter().cloned());
-                md.push_str(&format!("- query `{}`: {}\n", q.key, vals.join(", ")));
+                md.push_str(&format!(
+                    "- query `{}`: {}\n",
+                    cell(&q.key),
+                    cell(&vals.join(", "))
+                ));
             }
             if !e.query.is_empty() {
                 md.push('\n');
             }
             if let Some(shape) = &e.shape {
-                md.push_str(&format!("`{}`\n", shape.compact(SHAPE_CAP)));
+                md.push_str(&format!("`{}`\n", cell(&shape.compact(SHAPE_CAP))));
             }
             if !e.request_headers.is_empty() {
                 let list: Vec<String> = e
                     .request_headers
                     .keys()
                     .map(|h| {
-                        if token_like(h) {
+                        let h = cell(h);
+                        if token_like(&h) {
                             format!("`{h}` (the app's scripts send this; the tool may need it)")
                         } else {
                             format!("`{h}`")
@@ -1101,7 +1114,11 @@ impl Index {
                     md.push('\n');
                 }
                 for (name, source) in sourced {
-                    md.push_str(&format!("- `{name}` \u{2190} {}\n", source_text(source)));
+                    md.push_str(&format!(
+                        "- `{}` \u{2190} {}\n",
+                        cell(name),
+                        source_text(source)
+                    ));
                 }
             }
         }
@@ -1113,9 +1130,9 @@ impl Index {
         for entry in &self.storage {
             md.push_str(&format!(
                 "- {} `{}`: `{}`\n",
-                entry.area,
+                cell(&entry.area),
                 cell(&entry.key),
-                entry.shape.compact(SHAPE_CAP)
+                cell(&entry.shape.compact(SHAPE_CAP))
             ));
         }
         if self.storage_more > 0 {
@@ -1132,7 +1149,7 @@ impl Index {
         for p in &self.page_shapes {
             md.push_str(&format!(
                 "\n### {} `{}` ({} visits)\n\n",
-                p.method,
+                cell(&p.method),
                 cell(&p.pattern),
                 p.visits
             ));
@@ -1157,7 +1174,9 @@ impl Index {
         for w in &self.who_am_i {
             md.push_str(&format!(
                 "- `GET {}{}` (score {})\n",
-                w.origin, w.path, w.score
+                cell(&w.origin),
+                cell(&w.path),
+                w.score
             ));
         }
         md.push_str("\n## Selector candidates\n\n");
@@ -1167,7 +1186,9 @@ impl Index {
         for s in &self.selectors {
             md.push_str(&format!(
                 "- `{}`: on {} of {} signed-in pages\n",
-                s.selector, s.pages, s.of
+                cell(&s.selector),
+                s.pages,
+                s.of
             ));
         }
         md.push_str("\n## Other origins\n\n");
@@ -1175,7 +1196,7 @@ impl Index {
             md.push_str("None.\n");
         }
         for o in &self.other_origins {
-            md.push_str(&format!("- `{}`: {} requests\n", o.origin, o.count));
+            md.push_str(&format!("- `{}`: {} requests\n", cell(&o.origin), o.count));
         }
         md
     }
@@ -1254,11 +1275,11 @@ fn other_origin(origin: &str) -> String {
 fn source_text(s: &Source) -> String {
     let mut text = String::new();
     if let Some(scheme) = &s.scheme {
-        text.push_str(&format!("\"{scheme} \" + "));
+        text.push_str(&format!("\"{} \" + ", cell(scheme)));
     }
     let place = cell(&s.where_);
     match (s.kind, &s.area) {
-        (SourceKind::Storage, Some(area)) => text.push_str(&format!("{area} `{place}`")),
+        (SourceKind::Storage, Some(area)) => text.push_str(&format!("{} `{place}`", cell(area))),
         (SourceKind::Storage, None) => text.push_str(&format!("storage `{place}`")),
         (SourceKind::Json, _) => text.push_str(&format!("json `{place}`")),
         (SourceKind::Cookie, _) => text.push_str(&format!("cookie `{place}`")),
@@ -1274,9 +1295,13 @@ fn source_text(s: &Source) -> String {
     text
 }
 
-/// A table cell or code span can't hold `|` or a backtick.
-fn cell(s: &str) -> String {
-    s.replace(['|', '`'], "")
+/// Text for `index.md`: a table cell or code span can't hold `|` or a
+/// backtick, and no control character (a newline too) may get through, or a
+/// recorded value could start a new line of what the agent reads.
+pub(super) fn cell(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '|' | '`'))
+        .collect()
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {

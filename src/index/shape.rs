@@ -248,6 +248,21 @@ fn of_at(value: &Value, depth: usize) -> Shape {
     }
 }
 
+/// Whether all of an object's keys are data rather than field names: 20 or
+/// more keys, or values that look like the entries of a dictionary. (A single
+/// key that is not a plain field name is handled by [`key_is_safe`].) Such
+/// keys must never be written in a path.
+pub(super) fn keys_are_data(map: &serde_json::Map<String, Value>) -> bool {
+    if map.len() >= 20 {
+        return true;
+    }
+    if map.len() < 3 {
+        return false;
+    }
+    let shapes: Vec<Shape> = map.values().map(Shape::of).collect();
+    is_dictionary(&shapes.iter().collect::<Vec<_>>())
+}
+
 /// Whether the values of an object look like the entries of a dictionary
 /// keyed by data: three or more values that are all objects of mostly the
 /// same keys, or all arrays of one merged element shape. A record, whose

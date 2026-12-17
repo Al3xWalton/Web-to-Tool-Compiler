@@ -791,11 +791,11 @@ fn list_shape(l: &ElementRef<'_>, links: &Links) -> Option<ListShape> {
 
 /// `index.md` lines for one page shape.
 pub(super) fn markdown(shape: &PageShape) -> String {
-    let c = |s: &str| s.replace(['|', '`'], "");
+    let c = |s: &str| super::cell(s);
     let join = |items: &[String], sep: &str| {
         items
             .iter()
-            .map(|i| i.replace(['|', '`'], ""))
+            .map(|i| super::cell(i))
             .collect::<Vec<_>>()
             .join(sep)
     };

@@ -373,9 +373,10 @@ fn walk<'a>(
             }
         }
         Value::Object(fields) => {
+            let data_keys = shape::keys_are_data(fields);
             for (key, item) in fields {
                 path.push('.');
-                if shape::key_is_safe(key) {
+                if !data_keys && shape::key_is_safe(key) {
                     path.push_str(key);
                 } else {
                     path.push_str("{key}");
@@ -389,17 +390,142 @@ fn walk<'a>(
     path.truncate(len);
 }
 
-/// A storage key or cookie name that can be written down. In this order:
-/// an e-mail address becomes `{id}`; so does a GUID, then a run of 16 or more
-/// letters and digits; a run of digits becomes `{n}`; after a token-kind word
-/// (`accesstoken`, `refreshtoken`, `idtoken`, `token`) the rest of the key is
-/// only identifiers and becomes `{id}`; the result is cut to 120 characters.
+/// A storage key or cookie name that can be written down. A key with any
+/// character outside `A-Z a-z 0-9 . _ : / -` (an e-mail address aside) is
+/// `{key}` as a whole: spaces and punctuation are where free text hides. In
+/// this order, otherwise: an e-mail address becomes `{id}`; so does a GUID;
+/// after a token-kind word (`accesstoken`, `refreshtoken`, `idtoken`, `token`)
+/// the rest of the key is only identifiers and becomes `{id}`; a run of 16 or
+/// more letters, digits, `-` and `_` becomes `{id}`; then the key is split on
+/// `. : / - _` and each piece must be a plain word (lower case or Capitalised,
+/// at most 20 letters) or it becomes `{id}`; digit runs become `{n}`. The
+/// result is cut to 120 characters.
 pub fn key_pattern(key: &str) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-');
+    // `@` and `+` pass only so that an e-mail address can be replaced below.
+    let clean = !key.is_empty() && key.chars().all(|c| allowed(c) || matches!(c, '@' | '+'));
+    if !clean {
+        return "{key}".to_owned();
+    }
     let s = replace_emails(key);
     let s = replace_guids(&s);
-    let s = replace_runs(&s);
     let s = cut_after_token_kind(&s);
+    let s = replace_long_runs(&s);
+    let s = words_only(&s);
     s.chars().take(MAX_KEY_PATTERN).collect()
+}
+
+/// Runs of 16 or more letters, digits, `-` and `_` (not counting a `-` or `_` at either end) become `{id}`.
+fn replace_long_runs(s: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for c in s.chars().chain(std::iter::once('\0')) {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            run.push(c);
+            continue;
+        }
+        // Edge `-` and `_` are separators, not part of the id.
+        let core = run.trim_matches(['-', '_']);
+        if run_length(core) >= 16 {
+            let lead = run.len() - run.trim_start_matches(['-', '_']).len();
+            out.push_str(&run[..lead]);
+            out.push_str("{id}");
+            out.push_str(&run[lead + core.len()..]);
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The length of a run, not counting a token-kind word in it: `refreshtoken`
+/// is a word the next step needs to see, not part of an id.
+fn run_length(core: &str) -> usize {
+    core.split(['-', '_'])
+        .map(|part| {
+            if TOKEN_KINDS.contains(&part.to_ascii_lowercase().as_str()) {
+                0
+            } else {
+                part.chars().count() + 1
+            }
+        })
+        .sum::<usize>()
+        .saturating_sub(1)
+}
+
+/// Splits on `. : / - _`, keeps the separators, and keeps each piece only if
+/// it is a plain word or a placeholder; digit runs become `{n}`.
+fn words_only(s: &str) -> String {
+    let mut out = String::new();
+    let mut piece = String::new();
+    for c in s.chars().chain(std::iter::once('\0')) {
+        if matches!(c, '.' | ':' | '/' | '-' | '_' | '\0') {
+            out.push_str(&plain_piece(&piece));
+            piece.clear();
+            if c != '\0' {
+                out.push(c);
+            }
+        } else {
+            piece.push(c);
+        }
+    }
+    out
+}
+
+fn plain_piece(piece: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    let mut rest = piece;
+    let flush = |word: &mut String, out: &mut String| -> bool {
+        let ok = word.is_empty() || is_plain_word(word);
+        out.push_str(word);
+        word.clear();
+        ok
+    };
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("{id}") {
+            if !flush(&mut word, &mut out) {
+                return "{id}".to_owned();
+            }
+            out.push_str("{id}");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{n}") {
+            if !flush(&mut word, &mut out) {
+                return "{id}".to_owned();
+            }
+            out.push_str("{n}");
+            rest = after;
+        } else if c.is_ascii_digit() {
+            if !flush(&mut word, &mut out) {
+                return "{id}".to_owned();
+            }
+            out.push_str("{n}");
+            rest = rest.trim_start_matches(|d: char| d.is_ascii_digit());
+        } else if c.is_ascii_alphabetic() {
+            word.push(c);
+            rest = &rest[1..];
+        } else {
+            return "{id}".to_owned();
+        }
+    }
+    if flush(&mut word, &mut out) {
+        out
+    } else {
+        "{id}".to_owned()
+    }
+}
+
+/// Lower case, or one capital then lower case; 20 letters at most.
+fn is_plain_word(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.len() <= 20
+        && !b.is_empty()
+        && b[1..].iter().all(u8::is_ascii_lowercase)
+        && b[0].is_ascii_alphabetic()
 }
 
 fn email_char(c: char) -> bool {
@@ -439,42 +565,6 @@ fn replace_guids(s: &str) -> String {
         };
         out.push(c);
         i += c.len_utf8();
-    }
-    out
-}
-
-/// Runs of 16 or more letters and digits become `{id}`, then runs of ASCII
-/// digits `{n}`.
-fn replace_runs(s: &str) -> String {
-    let mut long = String::new();
-    let mut run = String::new();
-    for c in s.chars().chain(std::iter::once('\0')) {
-        if c.is_alphanumeric() {
-            run.push(c);
-            continue;
-        }
-        if run.chars().count() >= 16 {
-            long.push_str("{id}");
-        } else {
-            long.push_str(&run);
-        }
-        run.clear();
-        if c != '\0' {
-            long.push(c);
-        }
-    }
-    let mut out = String::new();
-    let mut in_digits = false;
-    for c in long.chars() {
-        if c.is_ascii_digit() {
-            if !in_digits {
-                out.push_str("{n}");
-            }
-            in_digits = true;
-        } else {
-            in_digits = false;
-            out.push(c);
-        }
     }
     out
 }
@@ -538,24 +628,84 @@ mod tests {
             ),
             "{id}.abcd-login.example.com-refreshtoken-{id}"
         );
-        assert_eq!(key_pattern("session-abcdefghijklmnop"), "session-{id}");
-        assert_eq!(
-            key_pattern("session-abcdefghijklmno"),
-            "session-abcdefghijklmno"
-        );
+        // A run of letters, digits, `-` and `_` of 16 or more is one id.
+        assert_eq!(key_pattern("session-abcdefghijklmnop"), "{id}");
+        assert_eq!(key_pattern("session-abcdefg"), "session-abcdefg");
         assert_eq!(key_pattern("cache-12345-v2"), "cache-{n}-v{n}");
         assert_eq!(
             key_pattern("user:jane.doe@example.com:prefs"),
             "user:{id}:prefs"
         );
         assert_eq!(key_pattern("theme"), "theme");
-        assert_eq!(key_pattern("tokenizer-config"), "tokenizer-config");
+        assert_eq!(key_pattern("tokenizer-conf"), "tokenizer-conf");
         assert_eq!(key_pattern("auth-token"), "auth-token");
         assert_eq!(key_pattern("auth-token-abc"), "auth-token-{id}");
-        assert_eq!(key_pattern(&"a-".repeat(100)).chars().count(), 120);
+        assert_eq!(key_pattern(&"a/".repeat(100)).chars().count(), 120);
         // Nothing value-like survives, whatever the key.
         let nasty = format!("{}{}", "Z9".repeat(20), "0123456789");
         assert!(!key_pattern(&nasty).contains("Z9Z9"));
+    }
+
+    #[test]
+    fn key_patterns_keep_only_plain_words() {
+        // Tokens split by - and _ keep no letters.
+        assert_eq!(
+            key_pattern("abcDEF123-ghiJKL456_mnoPQR789-stuVWX012_yzABC345"),
+            "{id}"
+        );
+        // Short pieces that are not plain words are ids too.
+        assert_eq!(key_pattern("k-abcDEF123-x"), "k-{id}-x");
+        assert_eq!(key_pattern("Theme.darkMode"), "Theme.{id}");
+        assert_eq!(key_pattern("a/bb:Cc_d"), "a/bb:Cc_d");
+        // Free text, spaces and anything outside the allowed set hide the key.
+        assert_eq!(key_pattern("draft:Quarterly plan for Acme"), "{key}");
+        assert_eq!(key_pattern("recent_search_my secret topic"), "{key}");
+        assert_eq!(key_pattern("a\nb"), "{key}");
+        assert_eq!(key_pattern("a\u{7}b"), "{key}");
+        assert_eq!(key_pattern("caf\u{e9}"), "{key}");
+        assert_eq!(key_pattern("a{id}"), "{key}");
+        assert_eq!(key_pattern(""), "{key}");
+        // A user name between plain words is only a word, so it is not a secret
+        // the key can leak beyond one short lower-case piece.
+        assert_eq!(key_pattern("user_jsmith_prefs"), "{id}");
+        assert_eq!(key_pattern("us_jsmith_prefs"), "us_jsmith_prefs");
+        assert_eq!(key_pattern("us_j5mith_prefs"), "us_j{n}mith_prefs");
+        assert_eq!(key_pattern("v2.Draft"), "v{n}.Draft");
+    }
+
+    #[test]
+    fn json_paths_hide_keys_that_are_data() {
+        let v = json!({
+            "users": {
+                "alice": {"token": "zq-alice-token-001", "name": "Alice"},
+                "bob": {"token": "zq-bob-token-0002", "name": "Bob"},
+                "carol": {"token": "zq-carol-token-003", "name": "Carol"}
+            },
+            "settings": {"gatewayKey": "zq-settings-key-1", "region": "x"}
+        });
+        let paths: Vec<String> = leaves(&v).into_iter().map(|(p, _)| p).collect();
+        assert!(
+            paths.contains(&"$.users.{key}.token".to_owned()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"$.settings.gatewayKey".to_owned()),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|p| p.contains("alice")), "{paths:?}");
+        // Twenty keys or more are data, whatever the values are.
+        let mut many = serde_json::Map::new();
+        for i in 0..20 {
+            many.insert(
+                format!("field{}", char::from(b'a' + i)),
+                json!("zq-many-value-1"),
+            );
+        }
+        let paths: Vec<String> = leaves(&Value::Object(many))
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert!(paths.iter().all(|p| p == "$.{key}"), "{paths:?}");
     }
 
     #[test]
