@@ -26,7 +26,7 @@
 //!     description = "...",
 //!     annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)
 //! )]
-//! async fn week(&self, Parameters(args): Parameters<WeekArgs>) -> Result<Json<Week>, ErrorData> { /* ... */ }
+//! async fn week(&self, Parameters(args): Parameters<WeekArgs>) -> CallToolResult { /* ... */ }
 //!
 //! // A write: Codex (default `auto` mode) asks before each call.
 //! #[tool(
@@ -37,14 +37,19 @@
 //!
 //! # Output schemas
 //!
-//! Return `Result<Json<T>, ErrorData>` (or `Json<T>`) from a tool, where
-//! `T: Serialize + schemars::JsonSchema`. The macro takes `T`'s schema as
-//! the tool's `outputSchema` from the return type, and `Json` sends `T` as
-//! structured content. `T` must serialize to a JSON object. No helper is
-//! needed. A tool that must return a hand-built [`CallToolResult`] (for
-//! example to mark text untrusted) declares the schema with
-//! `output_schema = rmcp::handler::server::tool::schema_for_output::<T>()`
-//! in `#[tool(...)]`.
+//! `Json<T>` (from `rmcp`) suits a result with no third-party text and no
+//! `class`/`next` failures: return `Result<Json<T>, ErrorData>` (or
+//! `Json<T>`) with `T: Serialize + schemars::JsonSchema` serializing to a JSON
+//! object, and the macro takes `T`'s schema as the tool's `outputSchema` and
+//! `Json` sends `T` as structured content. It cannot add `untrusted_text` to
+//! the result, and an `Err(ErrorData)` is a protocol error, not a tool error
+//! carrying `class`, `reason` and `next`.
+//!
+//! A w2t tool therefore returns a hand-built [`CallToolResult`]
+//! ([`success`], [`untrusted`] or [`failure`]) and declares the schema with
+//! `output_schema = rmcp::handler::server::tool::schema_for_output::<T>()` in
+//! `#[tool(...)]`, as `method/build.md` says. `examples/demo-mcp.rs` does
+//! this.
 //!
 //! # Serialising calls
 //!
