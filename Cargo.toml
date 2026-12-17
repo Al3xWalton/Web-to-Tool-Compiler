@@ -2,7 +2,7 @@
 name = "w2t-kit"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 publish = false
 description = "w2t, the Web-to-Tool Compiler: a method for a coding agent to build a CLI and MCP server for one website, with the kit and indexer it uses."
 repository = "https://github.com/Al3xWalton/Web-to-Tool-Compiler"

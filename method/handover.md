@@ -41,7 +41,7 @@ Sections in this order (the template has them):
 5. **`## To install`.** Steps, each a caption in sentence case with no full stop, then one `bash` block: clone, `make setup-signing && make install`, `<name> auth login`, one or two first real commands with a sample of their output, `<name> mcp install --client claude`. Sample output is invented or scrubbed, never live account data.
 6. **`## Commands`.** One line on `--json`, then one bullet per command: `` `cmd <args>`: what it does. `` Keep the last three bullets: `auth login | status | logout`, `mcp install --client claude|codex|cursor` with `update [--apply]`, and `--help`.
 7. **`## Limits`** (the optional topic section; add others only if the data needs explaining). See below.
-8. **`## Notes`.** How long the sign-in lasts and what to do when it lapses. "**Provided as is.** … There is no warranty: see `LICENSE-MIT` and `LICENSE-APACHE`." "Not affiliated with or endorsed by <App>." The licence line last.
+8. **`## Notes`.** How long the sign-in lasts and what to do when it lapses. "**Provided as is.** … There is no warranty: see `LICENSE`." "Not affiliated with or endorsed by <App>." The licence line last.
 
 ## Limits
 
@@ -74,7 +74,7 @@ Later: `<name> update` checks for a newer build, and `<name> update --apply` ins
 
 ## The licence
 
-The template is `MIT OR Apache-2.0`: `license` in the workspace `Cargo.toml`, `LICENSE-MIT`, `LICENSE-APACHE`, and the last line of README.md. Tell the user it is a default. If they want another, they change all four together; do not choose for them.
+The template is `MIT`: `license` in the workspace `Cargo.toml`, `LICENSE`, and the last line of README.md. Tell the user it is a default. If they want another, they change all three together; do not choose for them.
 
 ## The final report
 

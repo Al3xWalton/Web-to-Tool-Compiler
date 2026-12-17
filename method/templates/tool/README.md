@@ -102,6 +102,6 @@ Add `--json` to any command for machine-readable output.
 
 - FILL: how long the sign-in lasts, and what to do when it lapses.
 - **Provided as is.** It reads what __App__'s own pages use, which __App__ can
-  change at any time. There is no warranty: see `LICENSE-MIT` and `LICENSE-APACHE`.
+  change at any time. There is no warranty: see `LICENSE`.
 - Not affiliated with or endorsed by __App__.
-- MIT OR Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+- MIT. See `LICENSE`.
