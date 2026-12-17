@@ -1,6 +1,6 @@
 # w2t: build a tool for one app
 
-Follow these pages to build a dedicated Rust CLI and MCP server for one app the user names: a website, a desktop app or a command-line tool. w2t's kit crate (`../src/`) holds the parts every tool shares. You write only what is specific to the app.
+Follow these pages to build a dedicated Rust CLI and MCP server for one website the user names. w2t's kit crate (`../src/`) holds the parts every tool shares. You write only what is specific to the app.
 
 ## What you build
 
@@ -14,7 +14,7 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
 
 ## The steps
 
-1. **Name the app, the tool and its folder,** and say the app's kind (website, desktop app, command-line tool). Agree the name and folder with the user. Check the name is free: `command -v <name>` prints nothing and `~/.cargo/bin/<name>` does not exist. If it is taken, ask for another name. Then scaffold from w2t's `Codebase/`:
+1. **Name the site, the tool and its folder.** Agree the name and folder with the user. Check the name is free: `command -v <name>` prints nothing and `~/.cargo/bin/<name>` does not exist. If it is taken, ask for another name. Then scaffold from w2t's `Codebase/`:
    ```
    method/new-tool.sh <target-dir> <name> "<App>" <app-url> ["<owner>"]
    ```

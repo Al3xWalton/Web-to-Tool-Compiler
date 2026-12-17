@@ -1,6 +1,6 @@
 # Investigating the app
 
-Steps 2 and 3 of [README.md](README.md). This page covers a website. For a desktop app or a command-line tool, stop and tell the user: w2t has no method for them yet.
+Steps 2 and 3 of [README.md](README.md). w2t covers websites only. For a desktop app or a command-line tool, stop and tell the user w2t doesn't build tools for them.
 
 You use w2t's own indexer, `w2t-index`. It opens a visible Chrome and the user signs in. Then it explores the app by itself, following links, and writes `evidence/index.md` and `index.json`: the app's endpoints and their JSON layouts, never a value. Your output is the list of operations and the evidence they rest on, for [operations.md](operations.md).
 
