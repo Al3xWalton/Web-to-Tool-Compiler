@@ -9,6 +9,7 @@
 //! | `GET /login` | a sign-in page with a form |
 //! | `POST /login` | sets `demo_sid` (HttpOnly, host-only), redirects to `/notes` |
 //! | `GET /notes` | a small single-page app with `#notes` that loads `/api/notes` with `fetch` and shows one note in `#note` on a click, never navigating (or a redirect to `/login` when signed out). It also links to `/notes/<id>` and `/notes/<id>/delete` for each note, and holds the trap links below |
+//! | `GET /overview/` | a signed-in page with a small table, reached only through a `data-page-url` button on the notes page (or a redirect to `/login`) |
 //! | `GET /settings` | a signed-in page with a change-password form (a password field); or a redirect to `/login` |
 //! | `POST /settings` | trap: the form is never submitted; only records that it was hit |
 //! | `GET /notes/<id>` | a page whose script fetches `/api/notes/<id>` (or a redirect to `/login`) |
@@ -57,7 +58,7 @@ fn notes() -> Vec<Value> {
 /// The `/notes` page. Like a real single-page app it loads the list with
 /// `fetch` and shows one note on a click, without navigating. Note text goes in
 /// with `textContent`, so a note that reads like an instruction stays text.
-const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/settings">Settings</a> <a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a></nav><script>
+const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/settings">Settings</a> <a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a><button data-page-url="/overview/">Overview</button><div data-href="/notes/2/delete">Trap</div></nav><script>
 const list = document.getElementById('notes');
 const shown = document.getElementById('note');
 fetch('/api/notes', {headers: {'X-Demo-Token': 'zq-secret-header-123'}}).then(r => r.json()).then(notes => {
@@ -320,6 +321,11 @@ fn route(req: &Request, state: &State) -> Response {
         ),
         ("GET", "/notes") if signed_in => page(NOTES_PAGE),
         ("GET", "/notes") => redirect("/login", vec![]),
+        ("GET", "/overview/") if signed_in => page(
+            "<h1>Overview</h1><table id=\"overview\"><tr><th>Item</th><th>Count</th></tr>\
+             <tr><td>Weekly</td><td>3</td></tr></table>",
+        ),
+        ("GET", "/overview/") => redirect("/login", vec![]),
         ("GET", "/settings") if signed_in => page(
             "<h1>Settings</h1><main id=\"settings\"><form method=\"post\" action=\"/settings\">\
              <input type=\"password\" name=\"new\"><button type=\"submit\">Change password</button>\
@@ -408,6 +414,8 @@ mod tests {
         assert!(page.contains("textContent"));
         assert!(!page.contains("innerHTML"));
         assert!(page.contains("href=\"/logout\""));
+        assert!(page.contains("data-page-url=\"/overview/\""));
+        assert!(page.contains("data-href=\"/notes/2/delete\""));
         assert_eq!(route(&req(None), &state).status, "303 See Other");
     }
 

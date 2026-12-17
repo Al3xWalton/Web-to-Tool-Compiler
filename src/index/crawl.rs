@@ -6,7 +6,8 @@
 //! - **Moves by `goto` only.** It never clicks, types or submits. The only
 //!   scripts it runs are [`LINK_SCRIPT`] and [`PASSWORD_SCRIPT`] (and the
 //!   recorder's landmark script on its own).
-//! - **Reads only link targets.** A page script hands back `a.href` strings;
+//! - **Reads only link targets.** A page script hands back `a.href` strings and
+//!   the page addresses in `data-*` attributes (such as `data-page-url`);
 //!   Rust validates each with the indexer's fail-closed URL parsing and keeps
 //!   it only if [`Frontier::offer`] says so (same app origin, not a sign-in or
 //!   log-out or delete-style or file link, a new URL, and under the limit for
@@ -112,9 +113,12 @@ const NAV_TIMEOUT: Duration = Duration::from_secs(20);
 /// Landings outside the app in a row that mean the session ended.
 const OFF_APP_LIMIT: u32 = 3;
 
-/// Collects `a[href]` as absolute URLs and returns them as a JSON array of
-/// strings, nothing else: no text, no other attribute. Links with a `download`
-/// attribute are skipped.
+/// Collects `a[href]` and the page addresses an app keeps in `data-*`
+/// attributes of any element (`data-page-url`, `data-href`, `data-url`,
+/// `data-link`, `data-target-url`, `data-src-url`), as absolute URLs against the
+/// page's base, and returns them as a JSON array of strings, nothing else: no
+/// text, no other attribute. Links with a `download` attribute are skipped. At
+/// most 500 in all. It reads and never clicks; Rust judges each one.
 pub const LINK_SCRIPT: &str = r#"(function () {
   var out = [];
   var anchors = document.querySelectorAll('a[href]');
@@ -122,6 +126,15 @@ pub const LINK_SCRIPT: &str = r#"(function () {
     var a = anchors[i];
     if (a.hasAttribute('download')) { continue; }
     if (typeof a.href === 'string') { out.push(a.href); }
+  }
+  var names = ['pageUrl', 'href', 'url', 'link', 'targetUrl', 'srcUrl'];
+  var tagged = document.querySelectorAll('[data-page-url],[data-href],[data-url],[data-link],[data-target-url],[data-src-url]');
+  for (var j = 0; j < tagged.length && out.length < 500; j++) {
+    for (var k = 0; k < names.length && out.length < 500; k++) {
+      var raw = tagged[j].dataset[names[k]];
+      if (typeof raw !== 'string' || raw === '') { continue; }
+      try { out.push(new URL(raw, document.baseURI).href); } catch (e) { }
+    }
   }
   return JSON.stringify(out);
 })()"#;
@@ -864,6 +877,18 @@ mod tests {
             );
         }
         assert!(LINK_SCRIPT.contains("a.href"));
+        for name in [
+            "data-page-url",
+            "data-href",
+            "data-url",
+            "data-link",
+            "data-target-url",
+            "data-src-url",
+            "dataset",
+            "document.baseURI",
+        ] {
+            assert!(LINK_SCRIPT.contains(name), "link script lacks {name}");
+        }
         assert!(LINK_SCRIPT.contains("download"));
         assert!(LINK_SCRIPT.contains("JSON.stringify"));
         assert!(PASSWORD_SCRIPT.contains("input[type=password]"));
