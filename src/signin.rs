@@ -61,7 +61,8 @@
 //! A [`StorageMatch`] reads the key *names* of one origin and area, keeps those
 //! containing every given string (case-sensitive, at most 20 captured per
 //! match) and, like named keys, is read and cleared only on its own origin.
-//! Every matching key is cleared, not only the ones captured.
+//! Every matching key is cleared, not only the ones captured. `excluding`
+//! adds strings a key must not contain.
 //!
 //! Cookie capture is by URL, not by name: **every** cookie Chrome would send
 //! to a URL in [`Capture::cookie_urls`] is captured and then deleted,
@@ -182,6 +183,10 @@ pub struct StorageMatch {
     pub area: StorageArea,
     /// Strings a key's name must all contain, e.g. `["-accesstoken-"]`.
     pub contains: Vec<String>,
+    /// Strings a key's name must contain **none** of, e.g. `["-accesstoken-"]`
+    /// to pick an account entry apart from token entries that share its
+    /// prefix. Set with [`StorageMatch::excluding`]. No string may be empty.
+    pub excludes: Vec<String>,
 }
 
 impl StorageMatch {
@@ -202,23 +207,44 @@ impl StorageMatch {
             origin: origin.into(),
             area,
             contains: contains.iter().map(|c| (*c).to_owned()).collect(),
+            excludes: Vec::new(),
         }
     }
 
-    /// True if `key` contains every string in `contains`. Always false for an
-    /// empty `contains` (which validation refuses anyway).
+    /// Also refuses any key whose name contains one of `excludes`.
+    #[must_use]
+    pub fn excluding(mut self, excludes: &[&str]) -> Self {
+        self.excludes = excludes.iter().map(|e| (*e).to_owned()).collect();
+        self
+    }
+
+    /// True if `key` contains every string in `contains` and none of
+    /// `excludes`. Always false for an empty `contains` (which validation
+    /// refuses anyway).
     #[must_use]
     pub fn matches_key(&self, key: &str) -> bool {
-        !self.contains.is_empty() && self.contains.iter().all(|c| key.contains(c.as_str()))
+        !self.contains.is_empty()
+            && self.contains.iter().all(|c| key.contains(c.as_str()))
+            && !self
+                .excludes
+                .iter()
+                .any(|e| !e.is_empty() && key.contains(e.as_str()))
     }
 
     /// The match as words for a message, by its `contains` strings only.
     fn describe(&self) -> String {
         let parts: Vec<String> = self.contains.iter().map(|c| format!("\"{c}\"")).collect();
+        let not: Vec<String> = self.excludes.iter().map(|c| format!("\"{c}\"")).collect();
+        let without = if not.is_empty() {
+            String::new()
+        } else {
+            format!(" but not {}", not.join(" or "))
+        };
         format!(
-            "{} keys containing {} on {}",
+            "{} keys containing {}{} on {}",
             self.area.js(),
             parts.join(" and "),
+            without,
             self.origin
         )
     }
@@ -413,6 +439,13 @@ impl SignIn {
                 return Err(Error::Input(
                     "A storage match needs at least one non-empty string in `contains`, \
                      or it would take every key"
+                        .into(),
+                ));
+            }
+            if m.excludes.iter().any(String::is_empty) {
+                return Err(Error::Input(
+                    "A storage match's `excludes` must not hold an empty string, \
+                     or it would refuse every key"
                         .into(),
                 ));
             }
@@ -1594,6 +1627,40 @@ mod tests {
     }
 
     #[test]
+    fn excludes_refuse_keys_that_contain_any_of_them() {
+        let account = "u1.t1-login.example.com-t1";
+        let token = "u1.t1-login.example.com-accesstoken-c1-t1-read";
+        let m = StorageMatch::local(APP, &["-login.example.com-"]).excluding(&["-accesstoken-"]);
+        assert!(m.matches_key(account));
+        assert!(!m.matches_key(token));
+        // Any one exclude is enough to refuse.
+        let two =
+            StorageMatch::local(APP, &["login"]).excluding(&["-refreshtoken-", "-accesstoken-"]);
+        assert!(two.matches_key(account));
+        assert!(!two.matches_key(token));
+        assert!(!two.matches_key("u1-login-refreshtoken-x"));
+        // Without excludes both match, as before.
+        let plain = StorageMatch::local(APP, &["-login.example.com-"]);
+        assert!(plain.matches_key(account) && plain.matches_key(token));
+        assert!(m.describe().contains("but not \"-accesstoken-\""));
+    }
+
+    #[test]
+    fn an_empty_exclude_is_refused() {
+        let m = StorageMatch::local(APP, &["a"]).excluding(&["b", ""]);
+        let spec = SignIn::new(
+            "tool",
+            "https://a.example/",
+            SignedIn::new().storage_match(m.clone()),
+            Capture {
+                storage_matches: vec![m],
+                ..Capture::default()
+            },
+        );
+        assert!(matches!(spec.validate(), Err(Error::Input(_))));
+    }
+
+    #[test]
     fn a_storage_match_check_needs_one_matching_entry() {
         let m = StorageMatch::session(APP, &["-accesstoken-"]);
         let checks = [Check::StorageMatch(m.clone())];
@@ -2248,6 +2315,23 @@ mod tests {
         // many localStorage keys contain the pattern sees none.
         let gone = spec_for(&server, "/blank", "#b[data-access=\"0\"]", &[]);
         run_blocking(&runtime, &gone, &options).unwrap();
+
+        // Excludes: the shared prefix with the access entries refused takes
+        // only the refresh entry.
+        let only_refresh =
+            StorageMatch::session(&origin, &["login.example.com"]).excluding(&["-accesstoken-"]);
+        let excl_spec = SignIn::new(
+            "w2t-test",
+            tokens.clone(),
+            SignedIn::new().page_past_sign_in("127.0.0.1", &["/login"], "#t"),
+            Capture {
+                storage_matches: vec![only_refresh],
+                ..Capture::default()
+            },
+        );
+        let got = run_blocking(&runtime, &excl_spec, &options).unwrap();
+        assert_eq!(got.storage.len(), 1);
+        assert!(got.storage_value(&key_r).is_some());
 
         // More entries than the cap fail the sign-in, naming the strings and
         // the count, never a value; the entries are still cleared.
