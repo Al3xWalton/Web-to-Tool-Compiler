@@ -13,6 +13,10 @@ The user's sign-in is kept: updating replaces only the two programs.
 
 ## Quick path
 
+<!-- FILL: needs a remote (`update` fetches `origin/main`). With no remote, delete
+this section and steps 1 to 3, and make `UPDATE_STEPS` in the api crate's `lib.rs` match
+(method/handover.md, "No repository yet"). -->
+
 The built-in updater does all of this. Try it first:
 
 ```bash
@@ -50,9 +54,6 @@ https://github.com/FILL-github-user/__name__/blob/main/SETUP.md instead and stop
 
 ## 2. Check for a new version
 
-<!-- FILL: no remote yet (method/handover.md, "No repository yet"): replace steps 1-3
-with "copy the new folder over the old one", and say so under Limits in README.md. -->
-
 ```bash
 git fetch origin main && git log --oneline HEAD..origin/main
 ```
@@ -72,6 +73,8 @@ If this fails because of local changes, tell the user and stop. Do not
 discard their changes.
 
 ## 4. Build and install
+
+From the tool's folder (the clone, or the folder you were given):
 
 ```bash
 make install

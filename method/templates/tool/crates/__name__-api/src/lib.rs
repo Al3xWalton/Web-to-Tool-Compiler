@@ -24,6 +24,8 @@ pub const DEFAULT_URL: &str = "__url__";
 /// The guide, for `usage`, the server's instructions and the CLI's help.
 pub const GUIDE: &str = include_str!("../guide.md");
 /// What `UPDATE.md` says, built in as the steps `update` shows.
+// FILL: with no remote, `update --apply` cannot work: write the no-remote
+// steps from UPDATE.md here instead (method/handover.md, "No repository yet").
 pub const UPDATE_STEPS: &str =
     "1. Run `__name__ update --apply` in a terminal.\n2. Reconnect the MCP server in your agent.";
 
