@@ -1,19 +1,24 @@
 //! The indexer's pure half: observed web requests in, an index of the app's
 //! API out.
 //!
-//! The index holds URL patterns and JSON layouts, never values. A response
+//! The index holds URL patterns, JSON layouts and the structure of HTML pages,
+//! never values. A response
 //! body is reduced to a [`Shape`] the moment it is handed to
 //! [`IndexBuilder::request`] and the body is not kept; query values and path
 //! ids become placeholders (see [`pattern`]); requests to origins other than
 //! the app's are only counted. So the agent that reads `index.json` and
 //! `index.md` cannot see a secret or the user's data.
 //!
-//! [`pattern`] and [`shape`] drive no browser. [`record`] is the Chrome half
+//! A server-rendered page is reduced the same way, to tables, lists and
+//! headings with short plain labels only (see [`html`]).
+//!
+//! [`pattern`], [`shape`] and [`html`] drive no browser. [`record`] is the Chrome half
 //! that feeds the builder, [`crawl`] follows the app's links once the user has
 //! signed in, and [`run`] is the whole `w2t-index` flow around it.
 
 pub mod crawl;
 pub mod flow;
+pub mod html;
 pub mod pattern;
 pub mod record;
 pub mod shape;
@@ -44,6 +49,10 @@ const MAX_HEADER_NAMES: usize = 20;
 const MAX_SELECTORS: usize = 10;
 /// Most distinct page patterns kept; more are counted in `dropped_pages`.
 const MAX_PAGES: usize = 500;
+/// Most page layouts kept; more are counted in `dropped_page_shapes`.
+const MAX_PAGE_SHAPES: usize = 200;
+/// Characters of one page layout shown in `index.md` before it is cut.
+const PAGE_LAYOUT_CAP: usize = 4000;
 /// Most landmark selectors kept per page.
 const MAX_LANDMARKS_PER_PAGE: usize = 100;
 /// Most other origins listed; requests to the rest are counted in
@@ -63,12 +72,13 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 9] = [
+pub const LIMITS: [&str; 10] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
     "Request header names are recorded, never their values.",
     "Only what was visited: an endpoint that was not requested is not listed.",
     "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
-    "Exploration follows links only; anything behind a button or form is missed unless the user clicks it with --keep-open.",
+    "Exploration follows links and data-* page addresses only; anything reachable only through a script or a form is missed, and the agent reports it.",
+    "HTML pages are described by structure and short plain labels only; other text is recorded as a type.",
     "Requests to origins other than the app's are counted, nothing more.",
     "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",
     "Query values are kept only as short lowercase words, never for keys that can carry text or a secret.",
@@ -167,6 +177,19 @@ pub struct SelectorShare {
     pub of: u64,
 }
 
+/// The layout of one server-rendered page pattern, merged over its visits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PageLayout {
+    /// Upper-case HTTP method.
+    pub method: String,
+    /// `origin/path` pattern, as in [`Page`].
+    pub pattern: String,
+    /// Bodies read.
+    pub visits: u64,
+    /// What the page looks like.
+    pub shape: html::PageShape,
+}
+
 /// An origin that is not the app's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OtherOrigin {
@@ -203,8 +226,13 @@ pub struct Index {
     pub dropped_other_origins: u64,
     /// Requests lost because too many were in flight at once.
     pub dropped_requests: u64,
+    /// Page layouts not kept because the layout cap was reached.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped_page_shapes: u64,
     /// The page patterns loaded.
     pub pages: Vec<Page>,
+    /// The layouts of the server-rendered pages, by method and URL pattern.
+    pub page_shapes: Vec<PageLayout>,
     /// The app's endpoints.
     pub endpoints: Vec<Endpoint>,
     /// Who-am-I candidates, likeliest first.
@@ -259,6 +287,9 @@ pub struct IndexBuilder {
     /// Per page pattern: whether it was a sign-in page, and the selectors seen
     /// on it over all its loads.
     landmarks: BTreeMap<String, (bool, BTreeSet<String>)>,
+    /// Merged HTML layouts, by method and page pattern, with their visits.
+    page_shapes: BTreeMap<(String, String), (u64, html::PageShape)>,
+    dropped_page_shapes: u64,
     skipped: u64,
     dropped: u64,
     dropped_pages: u64,
@@ -287,6 +318,8 @@ impl IndexBuilder {
             pages: BTreeMap::new(),
             current_page: None,
             landmarks: BTreeMap::new(),
+            page_shapes: BTreeMap::new(),
+            dropped_page_shapes: 0,
             skipped: 0,
             dropped: 0,
             dropped_pages: 0,
@@ -437,6 +470,45 @@ impl IndexBuilder {
         }
     }
 
+    /// A server-rendered page body: reduced to a layout at once and not kept.
+    /// Only pages on an app origin count. Use [`IndexBuilder::page_shape`]
+    /// when the body was already parsed.
+    pub fn html(&mut self, method: &str, url: &str, body: &str) {
+        let shape = html::PageShape::of(body, url);
+        self.page_shape(method, url, shape);
+    }
+
+    /// The layout of a page already reduced by [`html::PageShape::of`], merged
+    /// into the layout of its method and page pattern. At most 200 patterns
+    /// are kept.
+    pub fn page_shape(&mut self, method: &str, url: &str, shape: html::PageShape) {
+        let Some(parsed) = pattern::parse(url) else {
+            self.skipped += 1;
+            return;
+        };
+        if !self.app_origins.contains(&parsed.origin) {
+            return;
+        }
+        let Some(method) = clean_method(method) else {
+            self.skipped += 1;
+            return;
+        };
+        let key = (method, format!("{}{}", parsed.origin, parsed.path));
+        if !self.page_shapes.contains_key(&key) && self.page_shapes.len() >= MAX_PAGE_SHAPES {
+            self.dropped_page_shapes += 1;
+            return;
+        }
+        match self.page_shapes.get_mut(&key) {
+            Some((visits, mine)) => {
+                *visits += 1;
+                mine.merge(&shape);
+            }
+            None => {
+                self.page_shapes.insert(key, (1, shape));
+            }
+        }
+    }
+
     /// The header names of a request already given to [`IndexBuilder::request`].
     /// `names` come from [`record::header_names`]; each is checked again here
     /// ([`header_name_ok`]). A request to an unknown endpoint is ignored.
@@ -581,7 +653,18 @@ impl IndexBuilder {
             dropped_landmarks: self.dropped_landmarks,
             dropped_other_origins: self.dropped_other,
             dropped_requests: self.dropped_requests,
+            dropped_page_shapes: self.dropped_page_shapes,
             pages,
+            page_shapes: self
+                .page_shapes
+                .into_iter()
+                .map(|((method, pattern), (visits, shape))| PageLayout {
+                    method,
+                    pattern,
+                    visits,
+                    shape,
+                })
+                .collect(),
             endpoints,
             who_am_i: who.into_iter().map(|(_, w)| w).collect(),
             selectors,
@@ -799,6 +882,10 @@ impl Index {
                 "Requests lost while too many were in flight",
                 self.dropped_requests,
             ),
+            (
+                "Page layouts dropped past the layout cap",
+                self.dropped_page_shapes,
+            ),
         ] {
             if n > 0 {
                 md.push_str(&format!("- {what}: {n}\n"));
@@ -879,6 +966,31 @@ impl Index {
                     String::new()
                 };
                 md.push_str(&format!("\nRequest headers: {}{more}\n", list.join(", ")));
+            }
+        }
+
+        md.push_str("\n## Page layouts\n");
+        if self.page_shapes.is_empty() {
+            md.push_str("\nNone.\n");
+        }
+        for p in &self.page_shapes {
+            md.push_str(&format!(
+                "\n### {} `{}` ({} visits)\n\n",
+                p.method,
+                cell(&p.pattern),
+                p.visits
+            ));
+            let block = html::markdown(&p.shape);
+            if block.len() > PAGE_LAYOUT_CAP {
+                let cut = (0..=PAGE_LAYOUT_CAP)
+                    .rev()
+                    .find(|i| block.is_char_boundary(*i))
+                    .unwrap_or(0);
+                let cut = block[..cut].rfind('\n').unwrap_or(cut);
+                md.push_str(&block[..cut]);
+                md.push_str("\n- ... cut; the full layout is in index.json\n");
+            } else {
+                md.push_str(&block);
             }
         }
 

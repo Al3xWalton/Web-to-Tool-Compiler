@@ -73,5 +73,5 @@ Take from it:
 - A new tab's first request can be missed: the indexer notices tabs by listing them every 250 ms.
 - Landmarks (selector candidates) are read 500 ms after a page loads, so a late-drawing element is missed.
 - Real MFA, CSRF tokens and cookie rotation are untried.
-- Exploration follows links only; anything behind a button or form is missed unless the user clicks it with `--keep-open`.
+- Exploration follows links and `data-*` page addresses only; anything reachable only through a script or a form is missed, and the agent reports it.
 - Only the pages visited are listed: up to 3 per kind, `--max-pages` in all, and a session that ends stops the exploring (the index says why in `crawl.stopped_because`).

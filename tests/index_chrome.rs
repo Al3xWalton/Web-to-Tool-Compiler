@@ -145,6 +145,9 @@ fn assert_no_values(dir: &Path) {
             "demo_sid",
             "sid-",
             "zq-secret-header-123",
+            "zq-secret-cell-123",
+            "First note",
+            "Second note",
         ] {
             assert!(!text.contains(value), "{file} holds {value:?}");
         }
@@ -383,9 +386,46 @@ fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResul
     );
     let one = endpoint("/api/notes/{id}").expect("GET /api/notes/{id} was found by exploring");
     assert!(one["count"].as_u64() >= Some(3), "one note per link: {one}");
+    // The page's HTML was reduced to a layout, with labels and types only.
+    let layout = json["page_shapes"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|p| p["method"] == "GET" && p["pattern"] == format!("{base}/overview/"))
+        })
+        .cloned()
+        .ok_or("no page layout for GET /overview/")?;
+    let table = layout["shape"]["tables"]
+        .as_array()
+        .and_then(|all| all.iter().find(|t| t["selector"] == "table#overview-table"))
+        .ok_or_else(|| format!("no table#overview-table: {layout}"))?;
+    assert_eq!(
+        table["row_labels"],
+        serde_json::json!(["Alpha", "Beta Gamma", "Overall"]),
+        "{table}"
+    );
+    assert_eq!(
+        table["headers"],
+        serde_json::json!(["Item", "{date}", "{date}"]),
+        "{table}"
+    );
+    assert_eq!(table["rows"], serde_json::json!({"min": 3, "max": 3}));
+    let list = &layout["shape"]["lists"][0];
+    assert_eq!(list["selector"], "ul#recent", "{layout}");
+    assert_eq!(list["entries"][0]["link"], "/notes/{id}", "{layout}");
+    assert_eq!(list["entries"][0]["text"], "{text}", "{layout}");
     let md = std::fs::read_to_string(out.join("index.md"))?;
+    assert!(md.contains("## Page layouts"), "{md}");
+    assert!(md.contains("table `table#overview-table`"), "{md}");
+    assert!(
+        md.contains("row labels: Alpha, Beta Gamma, Overall"),
+        "{md}"
+    );
     assert!(md.contains("- Exploration: "), "{md}");
-    assert!(md.contains("Exploration follows links only"), "{md}");
+    assert!(
+        md.contains("Exploration follows links and data-* page addresses only"),
+        "{md}"
+    );
     Ok(())
 }
 

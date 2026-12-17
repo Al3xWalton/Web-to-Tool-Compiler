@@ -935,3 +935,131 @@ fn request_header_names_stop_at_twenty_and_count_the_rest() {
     assert_eq!(idx.endpoints[0].request_headers_more, 10);
     assert!(idx.to_markdown().contains("(and 10 more sightings)"));
 }
+
+const OVERVIEW: &str = r#"<html><head><title>Overview</title></head><body>
+<h1>Ada Lovelace Example Person</h1>
+<table id="overview-table"><thead><tr><th>Item</th><th>2026-01-05</th></tr></thead>
+<tbody><tr><th>Alpha</th><td>zq-secret-cell-123</td></tr><tr><th>Overall</th><td>7</td></tr></tbody></table>
+<ul><li><a href="/notes/1">Shopping list</a></li><li><a href="/notes/2">Ideas</a></li></ul>
+</body></html>"#;
+
+#[test]
+fn html_pages_are_merged_per_method_and_pattern_and_hold_no_values() {
+    let mut b = builder();
+    b.html(
+        "get",
+        "https://notes.example.com/overview/?week=3",
+        OVERVIEW,
+    );
+    b.html(
+        "GET",
+        "https://notes.example.com/overview/",
+        &OVERVIEW.replace("<tr><th>Overall</th><td>7</td></tr>", ""),
+    );
+    // Another origin and a bad method are not recorded.
+    b.html("GET", "https://elsewhere.example.net/overview/", OVERVIEW);
+    b.html("GET /", "https://notes.example.com/other/", OVERVIEW);
+    let idx = b.finish();
+    assert_eq!(idx.page_shapes.len(), 1);
+    let p = &idx.page_shapes[0];
+    assert_eq!(p.method, "GET");
+    assert_eq!(p.pattern, "https://notes.example.com/overview/");
+    assert_eq!(p.visits, 2);
+    let t = &p.shape.tables[0];
+    assert_eq!(t.selector, "table#overview-table");
+    assert_eq!(t.rows.min, 1);
+    assert_eq!(t.rows.max, 2);
+    assert_eq!(t.headers, vec!["Item", "{date}"]);
+    assert_eq!(t.row_labels, vec!["Alpha", "Overall"]);
+    assert_eq!(p.shape.h1, vec!["{text}"]);
+    assert_eq!(
+        p.shape.lists[0].entries[0].link.as_deref(),
+        Some("/notes/{id}")
+    );
+
+    let json = serde_json::to_string_pretty(&idx).expect("json");
+    let md = idx.to_markdown();
+    for out in [&json, &md] {
+        assert!(!out.contains("zq-secret-cell-123"), "{out}");
+        assert!(!out.contains("Ada Lovelace Example Person"), "{out}");
+        assert!(!out.contains("Lovelace"), "{out}");
+        // List item and link texts are typed, never kept.
+        assert!(!out.contains("Shopping list"), "{out}");
+        assert!(!out.contains("Ideas"), "{out}");
+    }
+    assert!(json.contains("\"page_shapes\""));
+    assert!(md.contains("## Page layouts"), "{md}");
+    assert!(
+        md.contains("### GET `https://notes.example.com/overview/` (2 visits)"),
+        "{md}"
+    );
+    assert!(md.contains("table `table#overview-table`"), "{md}");
+    assert!(md.contains("headers: Item | {date}"), "{md}");
+    assert!(md.contains("row labels: Alpha, Overall"), "{md}");
+    assert!(md.contains("link `/notes/{id}`"), "{md}");
+}
+
+#[test]
+fn page_layouts_are_capped_with_an_overflow_count() {
+    let mut b = builder();
+    for i in 0..(MAX_PAGE_SHAPES + 3) {
+        b.html(
+            "GET",
+            &format!(
+                "https://notes.example.com/{}/",
+                word(u32::try_from(i).expect("small"))
+            ),
+            "<h1>Alpha</h1>",
+        );
+    }
+    // A pattern already kept still merges.
+    b.html("GET", "https://notes.example.com/a/", "<h1>Beta</h1>");
+    let idx = b.finish();
+    assert_eq!(idx.page_shapes.len(), MAX_PAGE_SHAPES);
+    assert_eq!(idx.dropped_page_shapes, 3);
+    let a = idx
+        .page_shapes
+        .iter()
+        .find(|p| p.pattern.ends_with("/a/"))
+        .expect("kept");
+    assert_eq!(a.visits, 2);
+    assert!(
+        idx.to_markdown()
+            .contains("- Page layouts dropped past the layout cap: 3")
+    );
+}
+
+#[test]
+fn a_long_page_layout_is_cut_in_the_markdown_only() {
+    let mut b = builder();
+    let tables: String = (0..10)
+        .map(|_| {
+            let heads = "<th>Head</th>".repeat(30);
+            let rows = "<tr><th>Row</th></tr>".repeat(30);
+            format!("<table><tr>{heads}</tr>{rows}</table>")
+        })
+        .collect();
+    b.html("GET", "https://notes.example.com/big/", &tables);
+    let idx = b.finish();
+    let md = idx.to_markdown();
+    assert!(md.contains("cut; the full layout is in index.json"), "{md}");
+    assert_eq!(idx.page_shapes[0].shape.tables.len(), 10);
+}
+
+#[test]
+fn the_limits_say_what_the_crawl_follows_and_how_html_is_described() {
+    let idx = builder().finish();
+    assert!(idx.limits.iter().any(|l| l.contains(
+        "Exploration follows links and data-* page addresses only; anything reachable only through a script or a form is missed"
+    )));
+    assert!(
+        idx.limits
+            .iter()
+            .all(|l| !l.contains("keep-open") && !l.contains("clicks"))
+    );
+    assert!(idx.limits.iter().any(|l| l.contains(
+        "HTML pages are described by structure and short plain labels only; other text is recorded as a type."
+    )));
+    let md = idx.to_markdown();
+    assert!(md.contains("## Page layouts\n\nNone."), "{md}");
+}

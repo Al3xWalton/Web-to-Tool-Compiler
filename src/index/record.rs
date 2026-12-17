@@ -12,7 +12,8 @@
 //!
 //! What it never reads, logs or stores: cookie, header or storage values,
 //! request bodies (Chrome sends them regardless; see [`network_enable`]) and
-//! page text. The one script it runs in a page reads DOM
+//! page text. A server-rendered page's HTML body is read only to reduce it to a
+//! layout (see [`super::html`]) and is dropped at once. The one script it runs in a page reads DOM
 //! structure only (see [`LANDMARK_SCRIPT`]).
 //!
 //! A closed window shows up as the browser having no pages left (or the
@@ -533,7 +534,37 @@ async fn on_finished(
     let Some(p) = pending.remove(id) else {
         return;
     };
-    let json_body = shared.is_app(&p.url)
+    let app = shared.is_app(&p.url);
+    let ok = p
+        .status
+        .is_some_and(|s| (200..300).contains(&s) && s != 204);
+    let html_page = app
+        && ok
+        && p.resource_type == "Document"
+        && p.mime.as_deref().is_some_and(is_html_mime)
+        && encoded_len < MAX_BODY as f64
+        && p.received < MAX_BODY as u64;
+    if html_page {
+        // The request is recorded first, as for any other; the body, if it
+        // can be had, is reduced to a layout and dropped. A body that cannot
+        // be had is not counted as a failure: the page is in `pages` anyway.
+        let body = fetch_body(page, id).await;
+        let method = p.method.clone();
+        let url = p.url.clone();
+        emit(shared, p, None);
+        if let Some(bytes) = body {
+            let parse_url = url.clone();
+            let shape = tokio::task::spawn_blocking(move || {
+                super::html::PageShape::of(&String::from_utf8_lossy(&bytes), &parse_url)
+            })
+            .await;
+            if let Ok(shape) = shape {
+                shared.builder().page_shape(&method, &url, shape);
+            }
+        }
+        return;
+    }
+    let json_body = app
         && p.mime.as_deref().is_some_and(is_json_mime)
         && p.status
             .is_some_and(|s| (200..300).contains(&s) && s != 204);
@@ -611,6 +642,21 @@ fn is_json_mime(mime: &str) -> bool {
 /// The parsed JSON body of a finished request, or `None` if it could not be
 /// fetched, was too large or did not parse. The body is not logged.
 async fn fetch_json(page: &Page, id: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&fetch_body(page, id).await?).ok()
+}
+
+/// `text/html`, with or without parameters.
+fn is_html_mime(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("text/html")
+}
+
+/// The body of a finished request, or `None` if Chrome could not give it or
+/// it is [`MAX_BODY`] bytes or more. The body is not logged.
+async fn fetch_body(page: &Page, id: &str) -> Option<Vec<u8>> {
     let params = GetResponseBodyParams::new(id.to_owned());
     let reply = tokio::time::timeout(BODY_TIMEOUT, page.execute(params))
         .await
@@ -624,10 +670,7 @@ async fn fetch_json(page: &Page, id: &str) -> Option<serde_json::Value> {
     } else {
         reply.body.into_bytes()
     };
-    if bytes.len() >= MAX_BODY {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    (bytes.len() < MAX_BODY).then_some(bytes)
 }
 
 /// Runs [`LANDMARK_SCRIPT`] on a page that has finished loading, if it is on
@@ -782,6 +825,14 @@ mod tests {
         );
         assert!(header_names(&serde_json::json!("x")).is_empty());
         assert_eq!(STANDARD_HEADERS.len(), 14);
+    }
+
+    #[test]
+    fn html_mimes() {
+        assert!(is_html_mime("text/html"));
+        assert!(is_html_mime("Text/HTML; charset=utf-8"));
+        assert!(!is_html_mime("text/plain"));
+        assert!(!is_html_mime("application/xhtml+xml"));
     }
 
     #[test]
