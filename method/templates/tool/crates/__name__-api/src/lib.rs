@@ -27,10 +27,6 @@ pub const GUIDE: &str = include_str!("../guide.md");
 pub const UPDATE_STEPS: &str =
     "1. Run `__name__ update --apply` in a terminal.\n2. Reconnect the MCP server in your agent.";
 
-// FILL: the cookie name that proves a sign-in (found while observing a signed-in session).
-/// The cookie that proves a sign-in.
-pub const COOKIE_NAME: &str = "FILL-cookie-name";
-
 /// Every MCP tool the server offers. All of them only read. `mcp install`
 /// prints this list, and the server's own tests check that it serves exactly
 /// these. Add a tool here when you add it to the server.
@@ -46,8 +42,10 @@ pub fn mcp_tools() -> Vec<McpTool> {
 /// the session runs out, so `auth status` can say.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
-    /// The display name the app gave.
-    pub user: String,
+    /// The display name the app gave; `None` if the app has no read that
+    /// says who is signed in.
+    #[serde(default)]
+    pub user: Option<String>,
     /// The app's cookies, sent only through `cookie_header`.
     pub cookies: Vec<Cookie>,
     /// When the session ends, as Unix seconds; `None` if not known.
@@ -58,9 +56,11 @@ pub struct Session {
 impl Session {
     /// A new session. It ends when the first of its cookies does.
     #[must_use]
-    pub fn new(user: String, cookies: Vec<Cookie>) -> Self {
-        // FILL: if the app's sessions have a fixed length but use browser-session
-        // cookies (no expiry), set `expires_at` to login time plus that length.
+    pub fn new(user: Option<String>, cookies: Vec<Cookie>) -> Self {
+        // Cookies with no expiry (browser-session cookies) leave this `None`,
+        // and `auth status` says the end is not known. FILL: if the app's
+        // sessions have a fixed length, set `expires_at` to login time plus
+        // that length instead; otherwise delete this comment.
         let expires_at = cookies
             .iter()
             .filter_map(|c| c.expires)
@@ -102,12 +102,16 @@ mod tests {
 
     #[test]
     fn a_session_ends_with_its_first_cookie() {
-        let s = Session::new("A".into(), vec![cookie(Some(2000.0)), cookie(Some(1000.5))]);
+        let s = Session::new(None, vec![cookie(Some(2000.0)), cookie(Some(1000.5))]);
         assert_eq!(s.expires_at, Some(1000));
-        assert_eq!(
-            Session::new("A".into(), vec![cookie(None)]).expires_at,
-            None
-        );
+        assert_eq!(Session::new(None, vec![cookie(None)]).expires_at, None);
+    }
+
+    #[test]
+    fn a_session_may_have_no_name() {
+        let stored = r#"{"cookies":[],"expires_at":null}"#;
+        let s: Session = serde_json::from_str(stored).expect("a session with no user");
+        assert_eq!(s.user, None);
     }
 
     #[test]

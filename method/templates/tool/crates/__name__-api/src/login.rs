@@ -3,7 +3,7 @@
 use w2t_kit::error::{Error, Result};
 use w2t_kit::signin::{Capture, SignIn, SignedIn};
 
-use crate::{COOKIE_NAME, TOOL};
+use crate::TOOL;
 
 /// The host of `base` without a port, e.g. `127.0.0.1`.
 fn host_of(base: &str) -> Result<&str> {
@@ -21,8 +21,8 @@ fn host_of(base: &str) -> Result<&str> {
 }
 
 /// The sign-in for the app at `base`: open the sign-in page; the user is in
-/// once a signed-in page shows its marker and the session cookie exists;
-/// keep the cookies Chrome would send to the app.
+/// once a signed-in page shows its marker; keep every cookie Chrome would
+/// send to the app.
 ///
 /// # Errors
 /// [`Error::Input`] if `base` has no host.
@@ -36,11 +36,12 @@ pub fn sign_in(base: &str) -> Result<SignIn> {
         SignedIn::new()
             // FILL: the paths that mean "still signing in" (the page must be
             // past all of them), and a CSS selector that exists only once
-            // signed in. A cookie name or a storage key can stand in for it.
-            .page_past_sign_in(host, &["/login"], "FILL-css-selector")
-            .cookies_present(base, &[COOKIE_NAME]),
+            // signed in (method/investigate.md, "The signed-in selector").
+            .page_past_sign_in(host, &["/login"], "FILL-css-selector"),
         Capture {
-            // FILL: the URLs whose cookies to keep, and any local/session
+            // FILL: the URLs whose cookies to keep: every cookie Chrome would
+            // send to them is copied, so list the app's base URL, plus its API
+            // origin if that differs, and nothing else. Add any local/session
             // storage keys the app's API needs (`StorageKey::local(..)`).
             cookie_urls: vec![base.to_owned()],
             storage: vec![],
@@ -55,14 +56,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_spec_names_the_page_cookie_and_capture() {
+    fn the_spec_names_the_page_and_capture() {
         let spec = sign_in("http://127.0.0.1:8765/").expect("a good URL");
         assert_eq!(spec.tool, TOOL);
         assert_eq!(spec.start_url, "http://127.0.0.1:8765/login");
-        assert!(spec.signed_in.checks().contains(&Check::CookiesPresent {
-            url: "http://127.0.0.1:8765".into(),
-            names: vec![COOKIE_NAME.into()],
-        }));
+        assert!(matches!(
+            spec.signed_in.checks(),
+            [Check::PageReached { host, .. }] if host == "127.0.0.1"
+        ));
         assert_eq!(spec.capture.cookie_urls, ["http://127.0.0.1:8765"]);
         assert!(sign_in("not a url").is_err());
     }

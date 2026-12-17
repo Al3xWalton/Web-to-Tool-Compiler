@@ -85,8 +85,13 @@ async fn run(cli: Cli) -> Result<()> {
             let base = base_url();
             let options = Options::new().timeout(Duration::from_secs(timeout));
             let captured = signin::run(&sign_in(&base)?, &options, cli::progress).await?;
+            // FILL: if the app has no read that says who is signed in, drop the
+            // call: save `Session::new(None, ..)` and print "Signed in." instead.
             let who = Client::new(&base)?.whoami(&captured.cookies).await?;
-            store.save(&Session::new(who.name.clone(), captured.cookies.clone()))?;
+            store.save(&Session::new(
+                Some(who.name.clone()),
+                captured.cookies.clone(),
+            ))?;
             let human = cli::signed_in_line(&who.name);
             print_result(
                 &mut out,

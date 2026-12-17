@@ -63,7 +63,7 @@ fn with_no_session_the_server_exits_before_the_handshake() -> TestResult {
 async fn the_server_serves_exactly_the_listed_read_only_tools() -> TestResult {
     let dir = TempDir::new("seeded")?;
     let session = Session::new(
-        "Test User".into(),
+        Some("Test User".into()),
         vec![Cookie {
             name: "sid".into(),
             value: "not-a-real-session".into(),

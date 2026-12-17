@@ -172,7 +172,7 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(store: SessionStore) -> Result<(), Box<dyn std::error::Error>> {
-    let user = store.load::<Session>().ok().map(|s| s.user);
+    let user = store.load::<Session>().ok().and_then(|s| s.user);
     let server = Server {
         store,
         client: Client::new(&base_url())?,
