@@ -1,6 +1,6 @@
 # Building the tool
 
-Do this after [operations.md](operations.md), in the folder [README.md](README.md) step 1 made. Paths starting `../` are in w2t's `Codebase/`; the rest are in the tool's folder.
+Do this after [operations.md](operations.md), in the folder [README.md](README.md) step 1 made. Paths starting `../` are in your clone of this repository; the rest are in the tool's folder.
 
 ## 1. Start from the scaffold
 
@@ -90,7 +90,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 
 ## 5. Commits
 
-Commit only when the user wants commits in this folder. The commit rules are the founder's:
+Commit only when the user wants commits in this folder. This commit format:
 
 - Title `type(scope): Summary`. Types: `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `build`, `ci`, `chore`, `style`, `ops`, `revert`.
 - Then a blank line, a clarification line under 50 characters, a blank line, at most 4 detail lines under 250 characters in total, a blank line, and one `+`, `?` or `-` bullet per change. No footer.

@@ -7,7 +7,7 @@
 # and fills in the placeholders:
 #   __name__   the tool's binary name, e.g. cvs    (lowercase, letters, digits, -)
 #   __App__    the app's display name              __url__    the app's base URL
-#   __kit__    the w2t Codebase this script is in  __year__   this year
+#   __kit__    the clone of this repository the script is in  __year__   this year
 #   __owner__  the author (default: git config user.name)
 # Then runs `git init -q -b main` there (no commit, no author), so the first
 # build already stamps a git checkout; without git it says so and carries on.

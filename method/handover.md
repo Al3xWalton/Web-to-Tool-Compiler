@@ -1,6 +1,6 @@
 # Handing over
 
-Do this after [test.md](test.md). The template already holds README.md, SETUP.md and UPDATE.md in the founder's format. Your job is to fill them with what is true for this tool, then report.
+Do this after [test.md](test.md). The template already holds README.md, SETUP.md and UPDATE.md in the format described below. Your job is to fill them with what is true for this tool, then report.
 
 ## Rules for all three files
 
@@ -12,7 +12,7 @@ Do this after [test.md](test.md). The template already holds README.md, SETUP.md
 
 ## No repository yet
 
-The founder's tools stay local until they say otherwise, so there may be no GitHub URL. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
+The user decides whether a tool gets a GitHub URL, so there may be none. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
 - **README.md:** the two "with an agent" blocks say "by following `SETUP.md` in `<absolute path of the tool's folder>`" and "`UPDATE.md` in" the same folder. The first install step is `cd <that path>`, not `git clone`.
 - **SETUP.md:** step 3 says "The code is in `<that path>`; use it", and the last line points at `UPDATE.md` there. The later `~/<name>` paths become that path.
 - **UPDATE.md** is already the no-remote form: copy the folder, `make install`, reconnect. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."

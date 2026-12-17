@@ -1,7 +1,7 @@
 # Setting up __name__ (for agents)
 
-<!-- FILL: every FILL in this file is for the agent. Adapt it from the founder's SETUP.md
-and delete these comments when done. With no GitHub URL yet, use the
+<!-- FILL: every FILL in this file is for the agent. Adapt it from the SETUP.md pattern
+in method/handover.md and delete these comments when done. With no GitHub URL yet, use the
 no-repo variant of FILL-github-user (method/handover.md, "No repository yet"). -->
 
 You are installing **__name__**, a read-only command-line tool for __App__,

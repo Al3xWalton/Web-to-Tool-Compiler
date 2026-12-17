@@ -736,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn the_word_list_holds_what_the_founder_asked_for() {
+    fn the_word_list_holds_every_sign_out_and_change_word() {
         for word in [
             "logout",
             "log_out",

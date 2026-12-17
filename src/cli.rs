@@ -2,7 +2,7 @@
 //! `auth login|status|logout`, `update [--apply]`, `mcp install --client`,
 //! `--json` and `--version` look and behave the same in every tool.
 //!
-//! Taken from the four CLIs' `main.rs`: a global `--json`, errors as
+//! Taken from the `main.rs` of the tools this kit was taken from: a global `--json`, errors as
 //! `error: ...` on stderr with exit code 1, and the same three families of
 //! commands. The tool keeps its own app commands and its own `main`; this
 //! module gives it clap pieces to drop in and small handlers to call.
@@ -64,7 +64,7 @@ use crate::session::SessionStore;
 use crate::signin::Captured;
 use crate::update::{self, ApplyReport, UpdateStatus};
 
-/// The exit code for any failure, as in the four CLIs.
+/// The exit code for any failure, as in those tools.
 pub const EXIT_FAILURE: u8 = 1;
 
 /// The global `--json` flag. `#[command(flatten)]` it into the tool's own
@@ -192,7 +192,7 @@ pub fn print_untrusted(out: &mut impl Write, json: bool, value: &impl Serialize,
 ///
 /// With `json`, `{class, reason, next}` goes to `out` (stdout) as JSON, so a
 /// script reading stdout always gets JSON. Without, `error: reason. next`
-/// goes to `err` (stderr), as in the four CLIs.
+/// goes to `err` (stderr), as in those tools.
 #[must_use]
 pub fn report_failure(
     out: &mut impl Write,

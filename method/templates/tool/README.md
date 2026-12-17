@@ -1,6 +1,6 @@
 # __name__
 
-<!-- FILL: every FILL in this file is for the agent. Follow method/handover.md in w2t's Codebase;
+<!-- FILL: every FILL in this file is for the agent. Follow method/handover.md in your clone of the w2t repository;
 delete these comments when done. Never write "unofficial" in public text.
 With no GitHub URL yet, use the no-repo variant of FILL-github-user (handover.md, "No repository yet"). -->
 

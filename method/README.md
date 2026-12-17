@@ -8,17 +8,17 @@ Follow these pages to build a dedicated Rust CLI and MCP server for one website 
 - Read-only. A write exists only if the user asks for that exact operation.
 - The family shape: `auth login|status|logout`, `update [--apply]`, `usage`, `mcp install --client`, `--json`, `--version`; on the server, `auth_status`, `update` and `usage`.
 - A Makefile with `setup-signing` and `install`, plus a README, SETUP.md and UPDATE.md.
-- Its own folder, never inside w2t's `Codebase/`: `crates/<name>-api`, `crates/<name>-cli`, `crates/<name>-mcp`.
+- Its own folder, never inside your clone of this repository: `crates/<name>-api`, `crates/<name>-cli`, `crates/<name>-mcp`.
 
 The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-mcp.rs` and `../examples/demo_shared/`. Its end-to-end test is `../tests/e2e.rs`.
 
 ## The steps
 
-1. **Name the site, the tool and its folder.** Agree the name and folder with the user. Check the name is free: `command -v <name>` prints nothing and `~/.cargo/bin/<name>` does not exist. If it is taken, ask for another name. Then scaffold from w2t's `Codebase/`:
+1. **Name the site, the tool and its folder.** If there is no clone of this repository yet, clone it: `git clone https://github.com/Al3xWalton/Web-to-Tool-Compiler`. Agree the name and folder with the user. Check the name is free: `command -v <name>` prints nothing and `~/.cargo/bin/<name>` does not exist. If it is taken, ask for another name. Then scaffold from the clone:
    ```
    method/new-tool.sh <target-dir> <name> "<App>" <app-url> ["<owner>"]
    ```
-   - `<target-dir>` must not exist, and must not be inside `Codebase/`.
+   - `<target-dir>` must not exist, and must not be inside the clone.
    - `<name>` is the tool's name, which the user chose: `^[a-z][a-z0-9-]*$`.
    - `"<App>"` is the app's display name. `<app-url>` starts with `https://` and may have a path (`https://app.example.com/Section`); the tool uses its origin for storage and settings (the client refuses plain http, except on `127.0.0.1` for tests).
    - `"<owner>"` is the author. It defaults to `git config user.name`.

@@ -20,7 +20,7 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' <app URL>
 
 A redirect shows the sign-in path. A 200 with no redirect is a single-page app: it signs in by script, so there is nothing to pass. Rely on the indexer's built-in sign-in segments (`login`, `logon`, `signin`, `sign-in`, `sso`, `saml`, `saml2`, `oidc`, `oauth`, `oauth2`, `auth`, `cas`, `accounts`, or ending `_auth`, `-auth`, `_login`, `-login`; `is_sign_in_path` in `../src/index/pattern.rs`), then check the sign-in pages the index lists (step 2). Pass any path they miss as `--sign-in-path`.
 
-From w2t's `Codebase/`. **Build it first,** so Chrome opens within seconds of the user saying they are ready:
+From your clone of this repository. **Build it first,** so Chrome opens within seconds of the user saying they are ready:
 
 ```
 cargo build -q --release --bin w2t-index
