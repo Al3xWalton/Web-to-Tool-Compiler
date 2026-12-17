@@ -18,6 +18,8 @@ const MAX_ATTEMPTS: u32 = 3;
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
 /// The most pages `get_list` reads. A longer list is an error, not a cut-off.
 const MAX_PAGES: usize = 50;
+/// The largest page `get_html` reads. A bigger one is an error.
+const HTML_LIMIT: usize = 5 * 1024 * 1024;
 /// How much of a refusal's body is read to describe it.
 const REFUSAL_BODY_LIMIT: usize = 16 * 1024;
 /// The longest any one fact in a refusal's reason may be.
@@ -89,8 +91,47 @@ impl Client {
     pub async fn get<T: DeserializeOwned>(&self, path: &str, cookies: &[Cookie]) -> Result<T> {
         // FILL: the investigation says which reads answer one value (`get`)
         // and which answer a paged list (`get_list`); each read picks one.
-        let response = self.fetch(&format!("{}{path}", self.base), cookies).await?;
+        let response = self
+            .fetch(&format!("{}{path}", self.base), cookies, None)
+            .await?;
         decode(response, path).await
+    }
+
+    /// One GET of a server-rendered page with the session's cookies; the HTML
+    /// body as text. It sends `Accept: text/html` and otherwise behaves like
+    /// [`Client::get`] (same User-Agent, status mapping and retry). A body
+    /// over 5 MB, or one that is not UTF-8, is an error.
+    ///
+    /// Use this for a read whose row in the investigation names a page and
+    /// its selectors; parse the result with `scraper` ([`Error::Decode`] if
+    /// the page is not the expected one).
+    ///
+    /// # Errors
+    /// As [`Client::whoami`]; also [`Error::Http`] if the body is over 5 MB and
+    /// [`Error::Decode`] if it is not text.
+    pub async fn get_html(&self, path: &str, cookies: &[Cookie]) -> Result<String> {
+        let mut response = self
+            .fetch(&format!("{}{path}", self.base), cookies, Some("text/html"))
+            .await?;
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > HTML_LIMIT {
+                        return Err(Error::Http(
+                            "The page is larger than this tool reads (5 MB)".into(),
+                        ));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(Error::Http(e.without_url().to_string())),
+            }
+        }
+        String::from_utf8(body).map_err(|_| Error::Decode {
+            what: path.to_owned(),
+            detail: "the page was not UTF-8 text".into(),
+        })
     }
 
     /// A paged list: GETs `path`, then follows each `Link: rel="next"` and joins
@@ -116,7 +157,7 @@ impl Client {
         let mut url = format!("{}{path}", self.base);
         let mut items = Vec::new();
         for page in 1..=MAX_PAGES {
-            let response = self.fetch(&url, cookies).await?;
+            let response = self.fetch(&url, cookies, None).await?;
             let next = next_link(&response, &base_url);
             items.extend(decode::<Vec<T>>(response, path).await?);
             match next {
@@ -132,18 +173,25 @@ impl Client {
     }
 
     /// One GET of `url` with the session's cookies; the response if the app
-    /// answered with success. On 429 or 503 it waits (the `Retry-After`
+    /// answered with success. `accept` replaces the default `Accept` header
+    /// when it is `Some`. On 429 or 503 it waits (the `Retry-After`
     /// seconds, at most 30, else 2 s then 4 s) and tries again, up to 3 tries.
-    async fn fetch(&self, url: &str, cookies: &[Cookie]) -> Result<reqwest::Response> {
+    async fn fetch(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        accept: Option<&'static str>,
+    ) -> Result<reqwest::Response> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         let header = cookie_header(cookies, &self.base, now).ok_or(Error::SessionExpired)?;
         for attempt in 1..=MAX_ATTEMPTS {
-            let response = self
-                .http
-                .get(url)
-                .header(COOKIE, header.clone())
+            let mut request = self.http.get(url).header(COOKIE, header.clone());
+            if let Some(accept) = accept {
+                request = request.header(ACCEPT, accept);
+            }
+            let response = request
                 .send()
                 .await
                 .map_err(|e| Error::Http(e.without_url().to_string()))?;
@@ -414,6 +462,42 @@ mod tests {
         let agent = format!("user-agent: __name__/{}", env!("CARGO_PKG_VERSION"));
         assert!(request.contains(&agent), "{request}");
         assert!(request.contains("accept: application/json"), "{request}");
+    }
+
+    /// A reply with an HTML body.
+    fn html(status: &str, body: &str) -> String {
+        reply(status, "content-type: text/html; charset=utf-8\r\n", body)
+    }
+
+    #[tokio::test]
+    async fn get_html_returns_the_body_and_asks_for_html() {
+        let page = "<table id=\"t\"><tr><td>1</td></tr></table>";
+        let (client, seen) = always(html("200 OK", page)).await;
+        let body = client.get_html("/page/", &cookies()).await.expect("ok");
+        assert_eq!(body, page);
+        let request = seen.lock().expect("lock")[0].to_ascii_lowercase();
+        assert!(request.contains("accept: text/html"), "{request}");
+        assert!(!request.contains("application/json"), "{request}");
+        let agent = format!("user-agent: __name__/{}", env!("CARGO_PKG_VERSION"));
+        assert!(request.contains(&agent), "{request}");
+    }
+
+    #[tokio::test]
+    async fn get_html_maps_403_to_refused_and_a_redirect_to_expired() {
+        let (client, _) = always(html("403 Forbidden", "<title>No</title>")).await;
+        let err = client.get_html("/p", &cookies()).await.expect_err("403");
+        assert_eq!(err.class(), "refused");
+        let (client, _) = always(reply("302 Found", "location: /login\r\n", "")).await;
+        let err = client.get_html("/p", &cookies()).await.expect_err("302");
+        assert_eq!(err.class(), "session_expired");
+    }
+
+    #[tokio::test]
+    async fn get_html_refuses_a_page_over_the_size_cap() {
+        let big = "a".repeat(HTML_LIMIT + 1);
+        let (client, _) = always(html("200 OK", &big)).await;
+        let err = client.get_html("/p", &cookies()).await.expect_err("big");
+        assert_eq!(err.class(), "http");
     }
 
     #[tokio::test]
