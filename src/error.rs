@@ -42,6 +42,17 @@ pub enum Error {
     /// A request failed for a reason other than an expired session.
     #[error("Request failed: {0}")]
     Http(String),
+    /// The app answered 403: it understood the request and refused it. This is
+    /// not an expired session, so signing in again will not help.
+    #[error("The app refused the request (status {status}): {reason}")]
+    Refused {
+        /// The HTTP status, normally 403.
+        status: u16,
+        /// Facts about the response (status, content type, `server` header,
+        /// a short error word or the page title), ASCII and cut short. Never a
+        /// cookie, a header of the request, the URL's query or the body.
+        reason: String,
+    },
     /// A response did not have the shape we expected.
     #[error("Unexpected response from {what}: {detail}")]
     Decode {
@@ -95,6 +106,7 @@ impl Error {
             Self::Browser(_) => "browser",
             Self::SignIn { .. } => "sign_in",
             Self::Http(_) => "http",
+            Self::Refused { .. } => "refused",
             Self::Decode { .. } => "decode",
             Self::Input(_) => "input",
             Self::Update { .. } => "update",
@@ -124,6 +136,9 @@ impl Error {
             ),
             Self::SignIn { next, .. } => next.clone(),
             Self::Http(_) => "Check the network connection, then try again once.".to_owned(),
+            Self::Refused { .. } => "Signing in again will not help. Check that the account \
+                 can see this in the app, or try again later."
+                .to_owned(),
             Self::Decode { .. } => format!(
                 "The app may have changed. Tell the user instead of guessing; \
                  `{tool} update` may have a fix."
@@ -197,6 +212,13 @@ mod tests {
             ),
             (Error::Http("timeout".into()), "http"),
             (
+                Error::Refused {
+                    status: 403,
+                    reason: "status 403; server edge".into(),
+                },
+                "refused",
+            ),
+            (
                 Error::Decode {
                     what: "the week page".into(),
                     detail: "no events".into(),
@@ -229,7 +251,7 @@ mod tests {
             assert_eq!(err.class(), want);
             assert!(seen.insert(err.class()), "duplicate class {want}");
         }
-        assert_eq!(seen.len(), 11);
+        assert_eq!(seen.len(), 12);
     }
 
     #[test]
@@ -249,6 +271,19 @@ mod tests {
                 .next("mytool")
                 .contains("`mytool auth login`")
         );
+    }
+
+    #[test]
+    fn refused_says_signing_in_again_will_not_help() {
+        let f = Error::Refused {
+            status: 403,
+            reason: "status 403; server edge".into(),
+        }
+        .failure("mytool");
+        assert_eq!(f.class, "refused");
+        assert!(f.reason.contains("status 403; server edge"));
+        assert!(f.next.contains("will not help"));
+        assert!(!f.next.contains("auth login"));
     }
 
     #[test]
