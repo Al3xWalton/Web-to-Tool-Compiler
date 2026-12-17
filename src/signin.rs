@@ -58,6 +58,11 @@
 //! check and is never captured. A sign-in that finishes in a pop-up or
 //! another tab is not seen.
 //!
+//! A [`StorageMatch`] reads the key *names* of one origin and area, keeps those
+//! containing every given string (case-sensitive, at most 20 captured per
+//! match) and, like named keys, is read and cleared only on its own origin.
+//! Every matching key is cleared, not only the ones captured.
+//!
 //! Cookie capture is by URL, not by name: **every** cookie Chrome would send
 //! to a URL in [`Capture::cookie_urls`] is captured and then deleted,
 //! whether or not a [`SignedIn`] check names it.
@@ -156,6 +161,69 @@ impl StorageKey {
     }
 }
 
+/// Most entries one [`StorageMatch`] captures. A sign-in library may keep
+/// several tokens, but never hundreds; more is a sign the match is too loose.
+pub const MAX_MATCHES_PER_PATTERN: usize = 20;
+
+/// Web storage keys on one origin and area whose names contain every one of
+/// some strings. For apps whose sign-in library keeps tokens under keys that
+/// hold ids, such as `<user-id>.<tenant>-<host>-accesstoken-<client>-<scopes>`,
+/// which a tool cannot name in advance but can describe by its fixed parts
+/// (`-accesstoken-`).
+///
+/// Matching is on the key's name only, is case-sensitive (as storage keys
+/// are), and needs **every** string in `contains` to appear. `contains` must
+/// not be empty, or the match would take everything.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StorageMatch {
+    /// The origin that owns the keys, e.g. `https://app.example.com`.
+    pub origin: String,
+    /// Which storage area.
+    pub area: StorageArea,
+    /// Strings a key's name must all contain, e.g. `["-accesstoken-"]`.
+    pub contains: Vec<String>,
+}
+
+impl StorageMatch {
+    /// A `localStorage` match on `origin`.
+    #[must_use]
+    pub fn local(origin: impl Into<String>, contains: &[&str]) -> Self {
+        Self::new(origin, StorageArea::Local, contains)
+    }
+
+    /// A `sessionStorage` match on `origin`.
+    #[must_use]
+    pub fn session(origin: impl Into<String>, contains: &[&str]) -> Self {
+        Self::new(origin, StorageArea::Session, contains)
+    }
+
+    fn new(origin: impl Into<String>, area: StorageArea, contains: &[&str]) -> Self {
+        Self {
+            origin: origin.into(),
+            area,
+            contains: contains.iter().map(|c| (*c).to_owned()).collect(),
+        }
+    }
+
+    /// True if `key` contains every string in `contains`. Always false for an
+    /// empty `contains` (which validation refuses anyway).
+    #[must_use]
+    pub fn matches_key(&self, key: &str) -> bool {
+        !self.contains.is_empty() && self.contains.iter().all(|c| key.contains(c.as_str()))
+    }
+
+    /// The match as words for a message, by its `contains` strings only.
+    fn describe(&self) -> String {
+        let parts: Vec<String> = self.contains.iter().map(|c| format!("\"{c}\"")).collect();
+        format!(
+            "{} keys containing {} on {}",
+            self.area.js(),
+            parts.join(" and "),
+            self.origin
+        )
+    }
+}
+
 /// One thing that must be true before the user counts as signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
@@ -181,6 +249,9 @@ pub enum Check {
     },
     /// The storage key is set, read only while the tab is on the key's origin.
     StorageKey(StorageKey),
+    /// At least one key on the origin and area matches, and has a non-empty
+    /// value. Read only while the tab is on the origin.
+    StorageMatch(StorageMatch),
 }
 
 /// What proves the user is signed in: a list of [`Check`]s that must **all**
@@ -234,6 +305,12 @@ impl SignedIn {
         self.check(Check::StorageKey(key))
     }
 
+    /// Adds [`Check::StorageMatch`].
+    #[must_use]
+    pub fn storage_match(self, m: StorageMatch) -> Self {
+        self.check(Check::StorageMatch(m))
+    }
+
     /// The checks, in the order they were added.
     #[must_use]
     pub fn checks(&self) -> &[Check] {
@@ -251,6 +328,12 @@ pub struct Capture {
     /// These storage keys are captured (each read on its own origin). A key
     /// that is not set there is an error.
     pub storage: Vec<StorageKey>,
+    /// Every entry whose key matches (each read on its own origin) is
+    /// captured, at most [`MAX_MATCHES_PER_PATTERN`] per match, and every
+    /// matching entry is cleared afterwards. A match that finds nothing is an
+    /// error. Build a `Capture` with `..Capture::default()` so new fields do
+    /// not break it.
+    pub storage_matches: Vec<StorageMatch>,
 }
 
 /// A sign-in to run: the tool, where to start, what proves success and what
@@ -312,9 +395,35 @@ impl SignIn {
                 ));
             }
         }
-        if self.capture.cookie_urls.is_empty() && self.capture.storage.is_empty() {
+        let matches =
+            self.capture
+                .storage_matches
+                .iter()
+                .chain(self.signed_in.checks.iter().filter_map(|c| match c {
+                    Check::StorageMatch(m) => Some(m),
+                    _ => None,
+                }));
+        for m in matches {
+            if origin_of(&m.origin).is_none() {
+                return Err(Error::Input(
+                    "A storage match's origin must look like https://app.example.com".into(),
+                ));
+            }
+            if m.contains.is_empty() || m.contains.iter().any(String::is_empty) {
+                return Err(Error::Input(
+                    "A storage match needs at least one non-empty string in `contains`, \
+                     or it would take every key"
+                        .into(),
+                ));
+            }
+        }
+        if self.capture.cookie_urls.is_empty()
+            && self.capture.storage.is_empty()
+            && self.capture.storage_matches.is_empty()
+        {
             return Err(Error::Input(
-                "The sign-in captures nothing: name cookie URLs or storage keys".into(),
+                "The sign-in captures nothing: name cookie URLs, storage keys or storage matches"
+                    .into(),
             ));
         }
         Ok(())
@@ -565,6 +674,8 @@ struct Snapshot {
     cookies: HashMap<String, HashSet<String>>,
     /// Storage keys that are set.
     storage: HashSet<StorageKey>,
+    /// Storage matches that have at least one entry with a non-empty value.
+    matched: HashSet<StorageMatch>,
 }
 
 /// A parsed `http(s)` URL: lowercased scheme and host, the explicit port if
@@ -686,6 +797,11 @@ fn evaluate(checks: &[Check], snap: &Snapshot) -> std::result::Result<(), String
                         key.key,
                         key.origin
                     ));
+                }
+            }
+            Check::StorageMatch(m) => {
+                if !snap.matched.contains(m) {
+                    return Err(format!("no key is set among the {}", m.describe()));
                 }
             }
         }
@@ -1034,6 +1150,14 @@ async fn take_snapshot(page: &Page, checks: &[Check]) -> Option<Snapshot> {
                     snap.storage.insert(key.clone());
                 }
             }
+            Check::StorageMatch(m) => {
+                if !matching_entries(page, m, url.as_deref(), 1)
+                    .await
+                    .is_empty()
+                {
+                    snap.matched.insert(m.clone());
+                }
+            }
         }
     }
     Some(snap)
@@ -1087,6 +1211,57 @@ async fn storage_remove(page: &Page, key: &StorageKey, url: Option<&str>) -> boo
     }
 }
 
+/// Every key in the match's storage area, or none if the tab (at `url`) is not
+/// on the match's origin or storage cannot be read. Names only, no values.
+async fn storage_keys(page: &Page, m: &StorageMatch, url: Option<&str>) -> Option<Vec<String>> {
+    if !url.is_some_and(|u| url_on_origin(u, &m.origin)) {
+        return None;
+    }
+    let js = format!(
+        "(function(){{try{{var s=window.{};var o=[];for(var i=0;i<s.length;i++){{o.push(s.key(i));}}\
+         return JSON.stringify(o);}}catch(e){{return null;}}}})()",
+        m.area.js()
+    );
+    let text = page.evaluate(js).await.ok()?.into_value::<String>().ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The keys of `m` that match, sorted so the order is stable.
+async fn matching_keys(page: &Page, m: &StorageMatch, url: Option<&str>) -> Vec<String> {
+    let mut keys: Vec<String> = storage_keys(page, m, url)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| m.matches_key(k))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Up to `limit` matching entries with a non-empty value.
+async fn matching_entries(
+    page: &Page,
+    m: &StorageMatch,
+    url: Option<&str>,
+    limit: usize,
+) -> Vec<StorageValue> {
+    let mut found = Vec::new();
+    for key in matching_keys(page, m, url).await {
+        if found.len() >= limit {
+            break;
+        }
+        let k = StorageKey {
+            origin: m.origin.clone(),
+            area: m.area,
+            key,
+        };
+        if let Some(value) = storage_get(page, &k, url).await.filter(|v| !v.is_empty()) {
+            found.push(StorageValue { key: k, value });
+        }
+    }
+    found
+}
+
 /// Copies out the cookies and storage values the tool named.
 async fn capture(page: &Page, what: &Capture) -> std::result::Result<Captured, Stop> {
     let mut captured = Captured::default();
@@ -1125,6 +1300,16 @@ async fn capture(page: &Page, what: &Capture) -> std::result::Result<Captured, S
             value,
         });
     }
+    for m in &what.storage_matches {
+        let found = matching_entries(page, m, url.as_deref(), MAX_MATCHES_PER_PATTERN).await;
+        if found.is_empty() {
+            return Err(Stop::KeyMissing(format!(
+                "No key was set among the {}",
+                m.describe()
+            )));
+        }
+        captured.storage.extend(found);
+    }
     Ok(captured)
 }
 
@@ -1161,6 +1346,22 @@ async fn forget(page: &Page, what: &Capture) -> bool {
             let removed = storage_remove(page, key, url.as_deref()).await;
             all_gone &= removed && storage_get(page, key, url.as_deref()).await.is_none();
         }
+    }
+    for m in &what.storage_matches {
+        if !url.as_deref().is_some_and(|u| url_on_origin(u, &m.origin)) {
+            all_gone = false;
+            continue;
+        }
+        // Every matching key goes, not only the ones that were captured.
+        for key in matching_keys(page, m, url.as_deref()).await {
+            let k = StorageKey {
+                origin: m.origin.clone(),
+                area: m.area,
+                key,
+            };
+            all_gone &= storage_remove(page, &k, url.as_deref()).await;
+        }
+        all_gone &= matching_keys(page, m, url.as_deref()).await.is_empty();
     }
     all_gone
 }
@@ -1331,11 +1532,90 @@ mod tests {
             "https://app.example.com/",
             SignedIn::new().storage_key(key.clone()),
             Capture {
-                cookie_urls: vec![],
                 storage: vec![key],
+                ..Capture::default()
             },
         );
         assert!(matches!(spec.validate(), Err(Error::Input(_))));
+    }
+
+    #[test]
+    fn a_match_needs_every_substring_and_is_case_sensitive() {
+        let m = StorageMatch::session(APP, &["-accesstoken-", "t1"]);
+        let key = "u1.t1-login.example.com-accesstoken-c1-t1-read";
+        assert!(m.matches_key(key));
+        // Partial: one of the two strings is missing.
+        assert!(!m.matches_key("u1.t9-login.example.com-accesstoken-c1-read"));
+        assert!(!m.matches_key("u1.t1-login.example.com-refreshtoken-c1-t1-read"));
+        // Case matters.
+        assert!(!m.matches_key("u1.t1-login.example.com-ACCESSTOKEN-c1-t1-read"));
+        // An empty list matches nothing, and the spec is refused.
+        let empty = StorageMatch::local(APP, &[]);
+        assert!(!empty.matches_key("anything"));
+        let spec = |m: StorageMatch| {
+            SignIn::new(
+                "tool",
+                "https://a.example/",
+                SignedIn::new().storage_match(m.clone()),
+                Capture {
+                    storage_matches: vec![m],
+                    ..Capture::default()
+                },
+            )
+        };
+        assert!(matches!(spec(empty).validate(), Err(Error::Input(_))));
+        assert!(matches!(
+            spec(StorageMatch::local(APP, &["a", ""])).validate(),
+            Err(Error::Input(_))
+        ));
+        assert!(matches!(
+            spec(StorageMatch::local("app.example.com", &["a"])).validate(),
+            Err(Error::Input(_))
+        ));
+        assert!(spec(m).validate().is_ok());
+    }
+
+    #[test]
+    fn a_storage_match_check_needs_one_matching_entry() {
+        let m = StorageMatch::session(APP, &["-accesstoken-"]);
+        let checks = [Check::StorageMatch(m.clone())];
+        let mut s = Snapshot::default();
+        let why = evaluate(&checks, &s).unwrap_err();
+        assert!(why.contains("\"-accesstoken-\""), "{why}");
+        assert!(why.contains(APP), "{why}");
+        // The same strings in the other area are a different match.
+        s.matched
+            .insert(StorageMatch::local(APP, &["-accesstoken-"]));
+        assert!(evaluate(&checks, &s).is_err());
+        s.matched.insert(m);
+        assert!(evaluate(&checks, &s).is_ok());
+    }
+
+    #[test]
+    fn a_missing_match_is_named_by_its_strings() {
+        let m = StorageMatch::local(APP, &["-accesstoken-", "t1"]);
+        let (reason, next) = reason_and_next(stop_error(
+            &Stop::KeyMissing(format!("No key was set among the {}", m.describe())),
+            "mytool",
+            Duration::from_secs(60),
+            None,
+        ));
+        assert!(reason.contains("\"-accesstoken-\" and \"t1\""), "{reason}");
+        assert!(next.contains("`mytool update`"));
+    }
+
+    #[test]
+    fn debug_hides_matched_values() {
+        let captured = Captured {
+            storage: vec![StorageValue {
+                key: StorageKey::session(APP, "u1-accesstoken-c1"),
+                value: "{\"secret\":\"MATCH-SECRET-3\"}".into(),
+            }],
+            ..Captured::default()
+        };
+        let text = format!("{captured:?}");
+        assert!(!text.contains("MATCH-SECRET-3"));
+        assert!(text.contains("<redacted>") && text.contains("u1-accesstoken-c1"));
     }
 
     fn reason_and_next(err: Error) -> (String, String) {
@@ -1454,7 +1734,7 @@ mod tests {
             SignedIn::new(),
             Capture {
                 cookie_urls: vec!["https://a.example/".into()],
-                storage: vec![],
+                ..Capture::default()
             },
         );
         assert!(matches!(spec.validate(), Err(Error::Input(_))));
@@ -1467,8 +1747,8 @@ mod tests {
             "https://a.example/",
             SignedIn::new().storage_key(StorageKey::local(APP, "k")),
             Capture {
-                cookie_urls: vec![],
                 storage: vec![StorageKey::local(APP, "k")],
+                ..Capture::default()
             },
         );
         assert!(ok.validate().is_ok());
@@ -1641,6 +1921,8 @@ mod tests {
 
     const SECRET_COOKIE: &str = "W2TCOOKIEVALUE0123456789";
     const SECRET_TOKEN: &str = "W2TTOKENVALUE9876543210";
+    const SECRET_ACCESS: &str = "zq-a";
+    const SECRET_REFRESH: &str = "zq-r";
 
     /// A tiny HTTP server on 127.0.0.1. `/` sets a cookie and a localStorage
     /// key; `/blank` sets nothing.
@@ -1677,12 +1959,30 @@ mod tests {
                                          </script></body></html>"
                                     ),
                                 )
+                            } else if request.starts_with("GET /tokens ") {
+                                (
+                                    String::new(),
+                                    format!(
+                                        "<html><body><div id=\"t\">t</div><script>\
+                                         var a=\"u1.t1-login.example.com-accesstoken-c1-t1-read\";\
+                                         var r=\"u1.t1-login.example.com-refreshtoken-c1-t1-read\";\
+                                         sessionStorage.setItem(a,'{{\"secret\":\"{SECRET_ACCESS}\"}}');\
+                                         sessionStorage.setItem(r,'{{\"secret\":\"{SECRET_REFRESH}\"}}');\
+                                         sessionStorage.setItem(\"unrelated\",\"keep\");\
+                                         localStorage.setItem(a,'{{\"secret\":\"{SECRET_ACCESS}\"}}');\
+                                         </script></body></html>"
+                                    ),
+                                )
                             } else if request.starts_with("GET /blank ") {
                                 (
                                     String::new(),
                                     "<html><body><div id=\"b\">b</div><script>\
-                                     document.getElementById(\"b\").setAttribute(\"data-token\",\
+                                     var b=document.getElementById(\"b\");\
+                                     b.setAttribute(\"data-token\",\
                                      String(localStorage.getItem(\"w2t_token\")));\
+                                     b.setAttribute(\"data-access\",String(Object.keys(\
+                                     localStorage).filter(function(k){return \
+                                     k.indexOf(\"-accesstoken-\")>=0;}).length));\
                                      </script></body></html>"
                                         .into(),
                                 )
@@ -1756,6 +2056,7 @@ mod tests {
             Capture {
                 cookie_urls: vec![url],
                 storage: storage.to_vec(),
+                ..Capture::default()
             },
         )
     }
@@ -1802,6 +2103,7 @@ mod tests {
             Capture {
                 cookie_urls: vec![home.clone()],
                 storage: vec![token.clone()],
+                ..Capture::default()
             },
         );
         let captured = run_blocking(&runtime, &spec, &options).unwrap();
@@ -1853,8 +2155,8 @@ mod tests {
             server.url("/"),
             SignedIn::new().storage_key(wrong.clone()),
             Capture {
-                cookie_urls: vec![],
                 storage: vec![wrong],
+                ..Capture::default()
             },
         );
         let (reason, _) = reason_and_next(run_blocking(&runtime, &wrong_spec, &short).unwrap_err());
@@ -1862,6 +2164,64 @@ mod tests {
             reason.contains("is not set on http://localhost"),
             "{reason}"
         );
+
+        // 6. Pattern matches: the page keeps an access and a refresh token in
+        //    sessionStorage (and the access one in localStorage too) under
+        //    keys that hold ids. The sign-in names only the fixed parts.
+        let tokens = server.url("/tokens");
+        let access = StorageMatch::session(&origin, &["-accesstoken-"]);
+        let refresh = StorageMatch::session(&origin, &["-refreshtoken-"]);
+        let local_access = StorageMatch::local(&origin, &["-accesstoken-"]);
+        let pattern_spec = SignIn::new(
+            "w2t-test",
+            tokens.clone(),
+            SignedIn::new()
+                .page_past_sign_in("127.0.0.1", &["/login"], "#t")
+                .storage_match(access.clone()),
+            Capture {
+                storage_matches: vec![access.clone(), refresh.clone(), local_access.clone()],
+                ..Capture::default()
+            },
+        );
+        let got = run_blocking(&runtime, &pattern_spec, &options).unwrap();
+        eprintln!("pattern captured: {got:?}");
+        let key_a = StorageKey::session(&origin, "u1.t1-login.example.com-accesstoken-c1-t1-read");
+        let key_r = StorageKey::session(&origin, "u1.t1-login.example.com-refreshtoken-c1-t1-read");
+        let key_l = StorageKey::local(&origin, "u1.t1-login.example.com-accesstoken-c1-t1-read");
+        assert_eq!(got.storage.len(), 3);
+        assert_eq!(
+            got.storage_value(&key_a),
+            Some(format!("{{\"secret\":\"{SECRET_ACCESS}\"}}").as_str())
+        );
+        assert_eq!(
+            got.storage_value(&key_r),
+            Some(format!("{{\"secret\":\"{SECRET_REFRESH}\"}}").as_str())
+        );
+        assert!(got.storage_value(&key_l).is_some());
+        assert!(got.profile_cleared, "matches were not confirmed cleared");
+        let shown = format!("{got:?}");
+        assert!(!shown.contains(SECRET_ACCESS) && !shown.contains(SECRET_REFRESH));
+        // Afterwards the profile no longer has them: a page that reports how
+        // many localStorage keys contain the pattern sees none.
+        let gone = spec_for(&server, "/blank", "#b[data-access=\"0\"]", &[]);
+        run_blocking(&runtime, &gone, &options).unwrap();
+
+        // A match that finds nothing fails like a missing key, naming the
+        // strings and no value.
+        let nothing = StorageMatch::session(&origin, &["-nothing-"]);
+        let missing_spec = SignIn::new(
+            "w2t-test",
+            tokens,
+            SignedIn::new().page_past_sign_in("127.0.0.1", &["/login"], "#t"),
+            Capture {
+                storage_matches: vec![nothing],
+                ..Capture::default()
+            },
+        );
+        let (reason, _) =
+            reason_and_next(run_blocking(&runtime, &missing_spec, &short).unwrap_err());
+        assert!(reason.contains("\"-nothing-\""), "{reason}");
+        assert!(!reason.contains(SECRET_ACCESS), "{reason}");
 
         // What is left on disk, for the report: Chrome encrypts cookie values,
         // and the HTTP cache keeps page bodies (this test's page embeds the token).

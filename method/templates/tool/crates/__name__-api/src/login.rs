@@ -44,7 +44,7 @@ pub fn sign_in(base: &str) -> Result<SignIn> {
             // origin if that differs, and nothing else. Add any local/session
             // storage keys the app's API needs (`StorageKey::local(..)`).
             cookie_urls: vec![base.to_owned()],
-            storage: vec![],
+            ..Capture::default()
         },
     ))
 }

@@ -34,7 +34,7 @@ pub fn sign_in(base: &str) -> Result<SignIn> {
         SignedIn::new().page_past_sign_in(host, &["/login"], "#notes"),
         Capture {
             cookie_urls: vec![base.to_owned()],
-            storage: vec![],
+            ..Capture::default()
         },
     ))
 }
