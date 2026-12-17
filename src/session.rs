@@ -276,6 +276,19 @@ impl SessionStore {
         Self::with_backend(tool, account, Box::new(SystemStore))
     }
 
+    /// The store for `tool` kept in plain files in `dir`, as a binary run
+    /// with `W2T_TEST_STORE_DIR=dir` keeps it. For tests only: it is absent
+    /// from release builds and non-Unix targets. The account is the one
+    /// [`SessionStore::new`] would use, so such a binary finds what is saved
+    /// here. `dir` must exist and be mode 0700.
+    #[cfg(all(debug_assertions, unix))]
+    #[must_use]
+    pub fn test_store(tool: &str, dir: &std::path::Path) -> Self {
+        let over = std::env::var(ACCOUNT_ENV).ok();
+        let account = account_from(over.as_deref());
+        Self::with_backend(tool, account, Box::new(TestFileStore { dir: dir.into() }))
+    }
+
     fn with_backend(tool: &str, account: String, backend: Box<dyn KeyStore + Send + Sync>) -> Self {
         Self {
             service: tool.to_owned(),
@@ -871,6 +884,20 @@ mod tests {
             "acct".into(),
             Box::new(TestFileStore { dir: dir.into() }),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_constructor_uses_the_new_account_and_the_folder() -> Result<()> {
+        let dir = private_dir("ctor", 0o700);
+        let s = SessionStore::test_store("mytool", &dir);
+        assert_eq!(s.service(), "mytool");
+        assert_eq!(s.account(), SessionStore::new("mytool").account());
+        s.save(&serde_json::json!({"k": 1}))?;
+        let file = dir.join(format!("mytool__{}", s.account()));
+        assert!(file.exists(), "the item is a file named service__account");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(unix)]
