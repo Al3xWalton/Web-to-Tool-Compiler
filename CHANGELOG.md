@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-17)
+
+The licence is now MIT only, and agents can set up and update w2t from the
+README.
 
 - **Licence:** w2t is now MIT only; 0.1.0 was MIT OR Apache-2.0. The tool
   template is MIT only too. Tools already built keep their own licence.
