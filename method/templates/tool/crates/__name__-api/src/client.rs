@@ -23,6 +23,8 @@ const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
 const MAX_PAGES: usize = 50;
 /// The largest page `get_html` reads. A bigger one is an error.
 const HTML_LIMIT: usize = 5 * 1024 * 1024;
+/// The largest settings JSON `get_public` reads. A bigger one is an error.
+const SETTINGS_LIMIT: usize = 1024 * 1024;
 /// How much of a refusal's body is read to describe it.
 const REFUSAL_BODY_LIMIT: usize = 16 * 1024;
 /// The longest any one fact in a refusal's reason may be.
@@ -82,8 +84,11 @@ impl Client {
     /// It sends `User-Agent: __name__/<version>` and `Accept: application/json`.
     ///
     /// # Errors
+    /// [`Error::Input`] if `base` is not https (http on 127.0.0.1 is allowed,
+    /// for tests): the tool never sends a session over plain http.
     /// [`Error::Http`] if the HTTP client cannot be built.
     pub fn new(base: &str) -> Result<Self> {
+        crate::token::require_secure(base)?;
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .default_headers(
@@ -135,7 +140,11 @@ impl Client {
                 "The settings answered with status {status}"
             )));
         }
-        decode(response, "the settings").await
+        let body = read_capped(response, SETTINGS_LIMIT, "The settings").await?;
+        serde_json::from_slice(&body).map_err(|_| Error::Decode {
+            what: "the settings".into(),
+            detail: "the answer was not the expected JSON".into(),
+        })
     }
 
     /// One POST of a form body (already encoded) to `url`, with `Origin` if
@@ -210,9 +219,7 @@ impl Client {
     pub async fn get<T: DeserializeOwned>(&self, path: &str, auth: Auth<'_>) -> Result<T> {
         // FILL: the investigation says which reads answer one value (`get`)
         // and which answer a paged list (`get_list`); each read picks one.
-        let response = self
-            .fetch(&format!("{}{path}", self.base), auth, None)
-            .await?;
+        let response = self.fetch(&self.url_for(path)?, auth, None).await?;
         decode(response, path).await
     }
 
@@ -230,7 +237,7 @@ impl Client {
     /// [`Error::Decode`] if it is not text.
     pub async fn get_html(&self, path: &str, auth: Auth<'_>) -> Result<String> {
         let mut response = self
-            .fetch(&format!("{}{path}", self.base), auth, Some("text/html"))
+            .fetch(&self.url_for(path)?, auth, Some("text/html"))
             .await?;
         let mut body = Vec::new();
         loop {
@@ -273,7 +280,7 @@ impl Client {
         // numbers), write that loop here instead of reading `Link`.
         let base_url = reqwest::Url::parse(&self.base)
             .map_err(|_| Error::Input("The app's base URL is not a valid URL".into()))?;
-        let mut url = format!("{}{path}", self.base);
+        let mut url = self.url_for(path)?;
         let mut items = Vec::new();
         for page in 1..=MAX_PAGES {
             let response = self.fetch(&url, auth, None).await?;
@@ -301,6 +308,16 @@ impl Client {
         auth: Auth<'_>,
         accept: Option<&'static str>,
     ) -> Result<reqwest::Response> {
+        // The session goes only to the app's own origin, whatever built `url`.
+        let target = reqwest::Url::parse(url)
+            .map_err(|_| Error::Input("That address is not a valid URL".into()))?;
+        let base = reqwest::Url::parse(&self.base)
+            .map_err(|_| Error::Input("The app's base URL is not a valid URL".into()))?;
+        if target.origin() != base.origin() || !target.username().is_empty() {
+            return Err(Error::Input(
+                "The tool only sends its session to the app's own address".into(),
+            ));
+        }
         let headers = self.auth_headers(auth).await?;
         for attempt in 1..=MAX_ATTEMPTS {
             let mut request = self.http.get(url).headers(headers.clone());
@@ -326,6 +343,17 @@ impl Client {
 }
 
 impl Client {
+    /// The full URL of `path` on the app. A path must start with a single `/`
+    /// and hold no backslash, so it can never change the host.
+    fn url_for(&self, path: &str) -> Result<String> {
+        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+            return Err(Error::Input(
+                "A path must start with a single `/` and stay on the app".into(),
+            ));
+        }
+        Ok(format!("{}{path}", self.base))
+    }
+
     /// The headers that carry the session: the cookie header, or the bearer
     /// token plus the settings headers. All are marked sensitive. No usable
     /// credentials is [`Error::SessionExpired`].
@@ -494,6 +522,30 @@ fn next_link(response: &reqwest::Response, base: &reqwest::Url) -> Option<String
     None
 }
 
+/// The whole body of `response`, if it is at most `limit` bytes. A longer
+/// body, or a read that fails part way, is an error, never a short answer.
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > limit {
+                    return Err(Error::Http(format!(
+                        "{what} answered with more than this tool reads ({limit} bytes)"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(e) => return Err(Error::Http(e.without_url().to_string())),
+        }
+    }
+}
+
 /// The response body decoded as `T`; anything else is a [`Error::Decode`].
 pub(crate) async fn decode<T: DeserializeOwned>(
     response: reqwest::Response,
@@ -536,6 +588,83 @@ mod tests {
 
     fn count(seen: &Seen) -> usize {
         seen.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_base_is_refused_but_localhost_is_not() {
+        for base in ["http://app.example.com", "ftp://127.0.0.1", "nonsense"] {
+            let err = Client::new(base).err().expect(base);
+            assert_eq!(err.class(), "input", "{base}");
+        }
+        assert!(Client::new("https://app.example.com/").is_ok());
+        assert!(Client::new("http://127.0.0.1:9").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_path_that_could_change_the_host_is_refused_before_sending() {
+        let (client, seen) = always(json("200 OK", "", r#"{"name":"Sam"}"#)).await;
+        for path in ["@evil.com/x", "//evil.com/x", "api/me", "/a\\b", ""] {
+            let err = client
+                .get::<Whoami>(path, Auth::Cookies(&cookies()))
+                .await
+                .expect_err(path);
+            assert_eq!(err.class(), "input", "{path}");
+            let err = client
+                .get_html(path, Auth::Cookies(&cookies()))
+                .await
+                .expect_err(path);
+            assert_eq!(err.class(), "input", "{path}");
+            let err = client
+                .get_list::<Whoami>(path, Auth::Cookies(&cookies()))
+                .await
+                .expect_err(path);
+            assert_eq!(err.class(), "input", "{path}");
+        }
+        assert_eq!(count(&seen), 0, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn a_url_off_the_base_origin_is_refused_before_sending() {
+        let (client, seen) = always(json("200 OK", "", "{}")).await;
+        let own = format!("{}/x", client.base);
+        for url in [
+            "http://127.0.0.1:9/x",
+            "https://evil.example.com/x",
+            "http://evil.example.com@127.0.0.1:9/x",
+        ] {
+            let err = client
+                .fetch(url, Auth::Bearer("t"), None)
+                .await
+                .expect_err(url);
+            assert_eq!(err.class(), "input", "{url}");
+        }
+        assert_eq!(count(&seen), 0, "nothing was sent");
+        client
+            .fetch(&own, Auth::Bearer("t"), None)
+            .await
+            .expect("the app's own origin");
+        assert_eq!(count(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn the_settings_read_has_a_size_cap() {
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(SETTINGS_LIMIT));
+        let (client, _) = always(json("200 OK", "", &big)).await;
+        let url = format!("{}/settings.json", client.base);
+        let err = client.get_public(&url).await.expect_err("too big");
+        assert_eq!(err.class(), "http");
+        let (client, _) = always(json("200 OK", "", r#"{"a":1}"#)).await;
+        let url = format!("{}/settings.json", client.base);
+        assert!(client.get_public(&url).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_an_error_not_a_short_answer() {
+        let torn =
+            "HTTP/1.1 200 OK\r\ncontent-length: 500\r\nconnection: close\r\n\r\n{\"a\"".to_owned();
+        let (client, _) = always(torn).await;
+        let url = format!("{}/settings.json", client.base);
+        assert!(client.get_public(&url).await.is_err());
     }
 
     #[tokio::test]

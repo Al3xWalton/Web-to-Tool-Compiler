@@ -20,7 +20,7 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
    ```
    - `<target-dir>` must not exist, and must not be inside `Codebase/`.
    - `<name>` is the tool's name, which the user chose: `^[a-z][a-z0-9-]*$`.
-   - `"<App>"` is the app's display name. `<base-url>` starts with `http://` or `https://`.
+   - `"<App>"` is the app's display name. `<base-url>` starts with `https://` (the client refuses plain http, except on `127.0.0.1` for tests).
    - `"<owner>"` is the author. It defaults to `git config user.name`.
    - No value may contain `"`, `\` or `|`.
 

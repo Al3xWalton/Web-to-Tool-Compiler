@@ -13,8 +13,11 @@ mod token;
 #[cfg(test)]
 mod test_support;
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
-use w2t_kit::error::Result;
+use w2t_kit::error::{Error, Result};
 use w2t_kit::install::McpTool;
 use w2t_kit::session::{Cookie, SessionStore};
 use w2t_kit::signin::Captured;
@@ -32,6 +35,12 @@ pub const TOOL: &str = "__name__";
 pub const APP: &str = "__App__";
 /// Where the app is, unless the `<NAME>_URL` variable (see [`base_url`]) says otherwise.
 pub const DEFAULT_URL: &str = "__url__";
+/// The identity provider's host, the only one a refresh token is ever sent
+/// to. It is fixed here, never read from the app's settings or an override.
+// TOKEN APP: the host of the token endpoint the index saw (its "Other
+// origins" list, or the authority in the settings), e.g.
+// `login.example.com`. A cookie app never uses it.
+pub const TOKEN_HOST: &str = "login.example.com";
 /// The guide, for `usage`, the server's instructions and the CLI's help.
 pub const GUIDE: &str = include_str!("../guide.md");
 /// What `UPDATE.md` says, built in as the steps `update` shows.
@@ -127,8 +136,9 @@ impl Session {
     }
 }
 
-/// Where and how to renew this app's token. Read at run time from the app's
-/// public settings, never typed in. A cookie app never calls it.
+/// Where and how to renew this app's token. The client id and the tenant
+/// path come from the app's public settings at run time, never typed in; the
+/// host is [`TOKEN_HOST`] and nothing else. A cookie app never calls it.
 async fn refresh_spec(client: &Client) -> Result<RefreshSpec> {
     // TOKEN APP: the settings URL, the dotted paths of the sign-in
     // library's authority and client id (the index's value sources), the
@@ -136,31 +146,164 @@ async fn refresh_spec(client: &Client) -> Result<RefreshSpec> {
     let settings = format!("{}/settings.json", base_url());
     let authority = read_setting(client, &settings, "auth.authority").await?;
     Ok(RefreshSpec {
-        token_endpoint: format!("{}/oauth2/v2.0/token", authority.trim_end_matches('/')),
+        token_endpoint: token_endpoint(&authority)?,
         client_id: read_setting(client, &settings, "auth.clientId").await?,
         scope: "TOKEN-APP-scope offline_access".into(),
         origin: Some(base_url()),
     })
 }
 
+/// The token endpoint for an `authority` read from the settings: only its path
+/// (a tenant, say) is used, on [`TOKEN_HOST`]. The host the settings name is
+/// ignored, so a changed settings file cannot move the refresh token.
+fn token_endpoint(authority: &str) -> Result<String> {
+    let bad = || Error::Decode {
+        what: "the settings".into(),
+        detail: "the authority is not a usable address".into(),
+    };
+    let url = reqwest::Url::parse(authority).map_err(|_| bad())?;
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|p| p.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let plain = |s: &&str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            && *s != "."
+            && *s != ".."
+    };
+    if !segments.iter().all(plain) {
+        return Err(bad());
+    }
+    let tenant: String = segments.iter().map(|s| format!("/{s}")).collect();
+    Ok(format!("https://{TOKEN_HOST}{tenant}/oauth2/v2.0/token"))
+}
+
+/// The folder for the tool's own lock file: the parent of the Chrome profile
+/// folder, `<data>/<tool>/`, created owner-only.
+fn lock_dir() -> Result<PathBuf> {
+    let profile = w2t_kit::signin::default_profile_dir(TOOL)?;
+    let dir = profile
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Error::Input("There is no folder for the tool's lock file".into()))?;
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir).map_err(|source| Error::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+/// How long a renewal waits for another process's renewal to finish.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// An exclusive advisory lock on `dir/session.lock`, released on drop (and
+/// by the system if the process dies).
+struct RenewLock(std::fs::File);
+
+impl RenewLock {
+    async fn take(dir: &Path) -> Result<Self> {
+        let path = dir.join("session.lock");
+        let io = |source| Error::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(io)?;
+        let started = Instant::now();
+        // `try_lock` and a short sleep, so waiting never blocks the runtime.
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed() > LOCK_WAIT {
+                        return Err(Error::Http(
+                            "Another copy of the tool is renewing the sign-in and did not \
+                             finish. Try again in a minute"
+                                .into(),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for RenewLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The saved session. A token app's access token is renewed first if it has
 /// under 5 minutes left, and the renewed session is saved back: the provider
 /// may have rotated the refresh token, and the old one then no longer works.
-/// Callers that renew run one at a time (the MCP server's lock).
+/// The CLI and the MCP server are separate processes, so the load, renewal and
+/// save run under a lock file in the tool's data folder, and the session is
+/// loaded again once the lock is held: the other process may have renewed it.
 ///
 /// # Errors
 /// [`w2t_kit::error::Error::SessionExpired`] with no session or once renewal
 /// has ended, and the errors of [`refresh`].
 pub async fn load_session(store: &SessionStore, client: &Client) -> Result<Session> {
-    let mut session: Session = store.load()?;
-    if session
+    let session: Session = store.load()?;
+    if !renewal_due(&session) {
+        return Ok(session);
+    }
+    load_session_in(store, client, &lock_dir()?, refresh_spec).await
+}
+
+fn renewal_due(session: &Session) -> bool {
+    session
         .token
         .as_ref()
         .is_some_and(|t| needs_refresh(t, now_unix()))
-    {
-        let spec = refresh_spec(client).await?;
-        session.renew(client, &spec).await?;
-        store.save(&session)?;
+}
+
+/// [`load_session`] with the lock folder and the way to find the
+/// [`RefreshSpec`] given, so a test can run it against a fake endpoint.
+async fn load_session_in<'a, F, Fut>(
+    store: &SessionStore,
+    client: &'a Client,
+    dir: &Path,
+    spec: F,
+) -> Result<Session>
+where
+    F: FnOnce(&'a Client) -> Fut,
+    Fut: std::future::Future<Output = Result<RefreshSpec>>,
+{
+    let _lock = RenewLock::take(dir).await?;
+    let mut session: Session = store.load()?;
+    if !renewal_due(&session) {
+        return Ok(session);
+    }
+    let spec = spec(client).await?;
+    session.renew(client, &spec).await?;
+    // The provider may have rotated the refresh token: the old one is now
+    // dead, so a failed save is tried once more, then reported.
+    if store.save(&session).is_err() && store.save(&session).is_err() {
+        return Err(Error::SignIn {
+            reason: "The sign-in was renewed but could not be saved".into(),
+            next: format!(
+                "Run `{TOOL} auth login` again: the old session may no longer work. \
+                 Check that the key store is unlocked and writable."
+            ),
+        });
     }
     Ok(session)
 }
@@ -291,6 +434,80 @@ mod tests {
                 .renew(&client, &spec)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn the_token_endpoint_takes_only_a_path_from_the_settings() {
+        assert_eq!(
+            token_endpoint("https://evil.example.net/tenant-1/").expect("ok"),
+            format!("https://{TOKEN_HOST}/tenant-1/oauth2/v2.0/token")
+        );
+        assert_eq!(
+            token_endpoint("https://anything.example.net").expect("ok"),
+            format!("https://{TOKEN_HOST}/oauth2/v2.0/token")
+        );
+        for bad in [
+            "nonsense",
+            "https://x.example.net/a%2f..%2fb",
+            "https://x.example.net/../x",
+            "https://x.example.net/a b",
+            "https://x.example.net/a?b=c@evil.example.net",
+        ] {
+            let got = token_endpoint(bad);
+            assert!(
+                got.as_ref()
+                    .map_or(true, |u| u.starts_with(&format!("https://{TOKEN_HOST}/"))
+                        && !u.contains('?')
+                        && !u.contains('@')),
+                "{bad}: {got:?}"
+            );
+        }
+        assert!(token_endpoint("https://x.example.net/a b").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_renewals_at_once_make_one_grant() {
+        use crate::test_support::{app, json};
+        let body = r#"{"access_token":"new-access-secret","expires_in":3600,"refresh_token":"new-refresh-secret","refresh_token_expires_in":7200}"#;
+        let (url, seen) = app(move |_, _, _| json("200 OK", "", body))
+            .await
+            .expect("endpoint");
+        let dir = std::env::temp_dir().join(format!("w2t-api-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_private_dir(&dir).expect("a private folder");
+        let store = SessionStore::test_store("t", &dir);
+        let mut old = Session::with_token(Some("Sam".into()), token(Some(now_unix() + 9000)));
+        old.token.as_mut().expect("token").expires_at = now_unix() - 10;
+        store.save(&old).expect("saved");
+        let client = Client::new(&url).expect("client");
+        let make_spec = |_: &Client| {
+            let endpoint = format!("{url}/token");
+            async move {
+                Ok(RefreshSpec {
+                    token_endpoint: endpoint,
+                    client_id: "c".into(),
+                    scope: "s".into(),
+                    origin: None,
+                })
+            }
+        };
+        let (a, b) = tokio::join!(
+            load_session_in(&store, &client, &dir, make_spec),
+            load_session_in(&store, &client, &dir, make_spec),
+        );
+        let (a, b) = (a.expect("first"), b.expect("second"));
+        let grants = seen.lock().expect("lock").len();
+        let saved: Session = store.load().expect("loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(grants, 1, "exactly one renewal");
+        assert!(matches!(a.auth(), Auth::Bearer("new-access-secret")));
+        assert!(matches!(b.auth(), Auth::Bearer("new-access-secret")));
+        assert!(matches!(saved.auth(), Auth::Bearer("new-access-secret")));
+        assert_eq!(
+            saved.token.map(|t| t.refresh_token).as_deref(),
+            Some("new-refresh-secret")
         );
     }
 

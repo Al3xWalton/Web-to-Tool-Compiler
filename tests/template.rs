@@ -52,7 +52,7 @@ fn script() -> PathBuf {
 }
 
 /// The URL the sample is made with, one the template could not have by accident.
-const SAMPLE_URL: &str = "http://sample.test:4321";
+const SAMPLE_URL: &str = "https://sample.test:4321";
 
 fn new_tool(target: &Path, name: &str) -> std::io::Result<Output> {
     Command::new(script())

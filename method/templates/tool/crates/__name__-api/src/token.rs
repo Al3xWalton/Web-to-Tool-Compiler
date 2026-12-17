@@ -13,13 +13,15 @@ use serde_json::Value;
 use w2t_kit::error::{Error, Result};
 use w2t_kit::signin::{Captured, StorageMatch};
 
-use crate::TOOL;
-use crate::client::{Client, fact};
+use crate::client::{Client, fact, read_capped};
+use crate::{TOKEN_HOST, TOOL};
 
 /// Renew when fewer seconds than this remain.
 const RENEW_WITHIN_SECS: i64 = 300;
 /// The most of the token endpoint's answer that is read.
 const ANSWER_LIMIT: usize = 64 * 1024;
+/// The longest lifetime a token answer may claim: a year, in seconds.
+const MAX_LIFETIME_SECS: i64 = 366 * 24 * 3600;
 
 /// The tokens a sign-in left: what the tool sends, and what renews it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,7 +52,9 @@ impl fmt::Debug for TokenSession {
 /// the app's settings at run time (`method/investigate.md`), not from code.
 #[derive(Debug, Clone)]
 pub struct RefreshSpec {
-    /// The identity provider's token endpoint. https, or http on 127.0.0.1.
+    /// The identity provider's token endpoint. Its host must be exactly
+    /// [`TOKEN_HOST`] (https), or 127.0.0.1 over http in tests; [`refresh`]
+    /// refuses any other before it sends anything.
     pub token_endpoint: String,
     /// The sign-in library's client id.
     pub client_id: String,
@@ -72,7 +76,7 @@ pub fn now_unix() -> i64 {
 /// True when the access token has fewer than 5 minutes left (or none).
 #[must_use]
 pub fn needs_refresh(token: &TokenSession, now: i64) -> bool {
-    token.expires_at - now < RENEW_WITHIN_SECS
+    token.expires_at.saturating_sub(now) < RENEW_WITHIN_SECS
 }
 
 /// `url` must be https, or http on 127.0.0.1 (for tests).
@@ -90,6 +94,30 @@ pub(crate) fn require_secure(url: &str) -> Result<()> {
     }
 }
 
+/// The token endpoint must be the pinned identity provider: https on exactly
+/// [`TOKEN_HOST`] with no user info, or http on 127.0.0.1 (for tests). The
+/// endpoint can come from the app's settings, so it is checked as a
+/// stranger's input: the refresh token must never go to another host.
+pub(crate) fn require_token_host(url: &str) -> Result<()> {
+    require_secure(url)?;
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| Error::Input("That address is not a valid URL".into()))?;
+    let pinned = parsed.scheme() == "https"
+        && parsed.host_str() == Some(TOKEN_HOST)
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    let local = parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1");
+    if pinned || local {
+        Ok(())
+    } else {
+        Err(Error::Input(
+            "The sign-in address is not the one this tool is built for, so the \
+             renewal was not sent"
+                .into(),
+        ))
+    }
+}
+
 /// Swaps the refresh token for a new access token.
 ///
 /// A new refresh token replaces the old one; with none, the old one stays.
@@ -97,7 +125,7 @@ pub(crate) fn require_secure(url: &str) -> Result<()> {
 ///
 /// # Errors
 /// [`Error::SessionExpired`] if the provider says `invalid_grant` or renewal
-/// has ended; [`Error::Input`] if the endpoint is not https;
+/// has ended; [`Error::Input`] if the endpoint is not https on [`TOKEN_HOST`];
 /// [`Error::Http`] (status and error code only) or [`Error::Decode`] otherwise.
 pub async fn refresh(
     client: &Client,
@@ -113,7 +141,7 @@ async fn refresh_at(
     session: &TokenSession,
     now: i64,
 ) -> Result<TokenSession> {
-    require_secure(&spec.token_endpoint)?;
+    require_token_host(&spec.token_endpoint)?;
     if session.refresh_expires_at.is_some_and(|end| end <= now) {
         return Err(Error::SessionExpired);
     }
@@ -126,17 +154,12 @@ async fn refresh_at(
         .append_pair("refresh_token", &session.refresh_token)
         .append_pair("scope", &spec.scope);
     let body = form.query().unwrap_or_default().to_owned();
-    let mut response = client
+    let response = client
         .post_form(&spec.token_endpoint, body, spec.origin.as_deref())
         .await?;
     let status = response.status().as_u16();
-    let mut answer = Vec::new();
-    while answer.len() < ANSWER_LIMIT {
-        match response.chunk().await {
-            Ok(Some(chunk)) => answer.extend_from_slice(&chunk),
-            _ => break,
-        }
-    }
+    // A failed read or an answer over the cap is an error, not a short answer.
+    let answer = read_capped(response, ANSWER_LIMIT, "The sign-in service").await?;
     let answer: Value = serde_json::from_slice(&answer).unwrap_or(Value::Null);
     if status != 200 {
         let code = answer
@@ -164,19 +187,24 @@ async fn refresh_at(
     let lifetime = answer
         .get("expires_in")
         .and_then(as_seconds)
-        .ok_or_else(|| bad("no expires_in"))?;
+        .filter(|s| (1..=MAX_LIFETIME_SECS).contains(s))
+        .ok_or_else(|| bad("no usable expires_in"))?;
     let new_refresh = answer
         .get("refresh_token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty());
-    let refresh_expires_at = answer
-        .get("refresh_token_expires_in")
-        .and_then(as_seconds)
-        .map(|s| now + s)
-        .or(session.refresh_expires_at);
+    let refresh_expires_at = match answer.get("refresh_token_expires_in") {
+        None | Some(Value::Null) => session.refresh_expires_at,
+        Some(v) => Some(
+            as_seconds(v)
+                .filter(|s| (1..=MAX_LIFETIME_SECS).contains(s))
+                .map(|s| now.saturating_add(s))
+                .ok_or_else(|| bad("no usable refresh_token_expires_in"))?,
+        ),
+    };
     Ok(TokenSession {
         access_token: access_token.to_owned(),
-        expires_at: now + lifetime,
+        expires_at: now.saturating_add(lifetime),
         refresh_token: new_refresh.unwrap_or(&session.refresh_token).to_owned(),
         refresh_expires_at,
     })
@@ -303,7 +331,8 @@ impl TokenSession {
             access_token,
             expires_at,
             refresh_token,
-            refresh_expires_at: entry_end.or(layout.refresh_lifetime_secs.map(|s| now + s)),
+            refresh_expires_at: entry_end
+                .or(layout.refresh_lifetime_secs.map(|s| now.saturating_add(s))),
         })
     }
 }
@@ -473,6 +502,117 @@ mod tests {
         }
         assert!(require_secure("https://login.example.com/token").is_ok());
         assert!(require_secure("http://127.0.0.1:9/token").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_on_another_host_is_refused_before_sending() {
+        let (url, seen) = endpoint(json("200 OK", "", "{}")).await;
+        let port = url
+            .rsplit(':')
+            .next()
+            .expect("port")
+            .trim_end_matches("/token");
+        for bad in [
+            "https://evil.example.com/token".to_owned(),
+            "https://login.example.com.evil.example.net/token".to_owned(),
+            "https://login.example.com@evil.example.net/token".to_owned(),
+            "https://evil.example.net/login.example.com/token".to_owned(),
+            // The exception is 127.0.0.1 exactly, over http.
+            format!("http://localhost:{port}/token"),
+            format!("http://127.0.0.2:{port}/token"),
+            format!("https://127.0.0.1:{port}.evil.example.net/token"),
+        ] {
+            let err = refresh_at(&client(), &spec(bad.clone()), &session(), NOW)
+                .await
+                .expect_err(&bad);
+            assert_eq!(err.class(), "input", "{bad}");
+            hidden(&format!("{err}"));
+        }
+        assert!(seen.lock().expect("lock").is_empty(), "nothing was sent");
+        assert!(require_token_host(&format!("https://{TOKEN_HOST}/t/oauth2/v2.0/token")).is_ok());
+        assert!(require_token_host(&format!("http://{TOKEN_HOST}/token")).is_err());
+        assert!(require_token_host("http://127.0.0.1:9/token").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unreasonable_lifetime_is_a_decode_error() {
+        for lifetime in [
+            "0",
+            "-5",
+            "31622401",
+            "9223372036854775807",
+            "1e300",
+            "\"abc\"",
+        ] {
+            let body = format!(r#"{{"access_token":"new-access-secret","expires_in":{lifetime}}}"#);
+            let (url, _) = endpoint(json("200 OK", "", &body)).await;
+            let err = refresh_at(&client(), &spec(url), &session(), NOW)
+                .await
+                .expect_err(lifetime);
+            assert_eq!(err.class(), "decode", "{lifetime}");
+            hidden(&format!("{err}"));
+        }
+        let body =
+            r#"{"access_token":"new-access-secret","expires_in":60,"refresh_token_expires_in":-1}"#;
+        let (url, _) = endpoint(json("200 OK", "", body)).await;
+        let err = refresh_at(&client(), &spec(url), &session(), NOW)
+            .await
+            .expect_err("bad refresh lifetime");
+        assert_eq!(err.class(), "decode");
+        // A huge clock cannot overflow either.
+        let body = r#"{"access_token":"new-access-secret","expires_in":31536000}"#;
+        let (url, _) = endpoint(json("200 OK", "", body)).await;
+        let renewed = refresh_at(&client(), &spec(url), &session(), i64::MAX - 5)
+            .await
+            .expect_err("the old session has ended by then");
+        assert_eq!(renewed.class(), "session_expired");
+        let mut open_ended = session();
+        open_ended.refresh_expires_at = None;
+        let (url, _) = endpoint(json("200 OK", "", body)).await;
+        let renewed = refresh_at(&client(), &spec(url), &open_ended, i64::MAX - 5)
+            .await
+            .expect("saturates");
+        assert_eq!(renewed.expires_at, i64::MAX);
+    }
+
+    #[test]
+    fn expiry_arithmetic_saturates() {
+        let mut s = session();
+        s.expires_at = i64::MIN;
+        assert!(needs_refresh(&s, i64::MAX));
+        s.expires_at = i64::MAX;
+        assert!(!needs_refresh(&s, i64::MIN));
+        let mut l = layout();
+        l.refresh_lifetime_secs = Some(i64::MAX);
+        let t = TokenSession::from_captured(&captured(), &l, NOW).expect("built");
+        assert_eq!(t.refresh_expires_at, Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn a_torn_or_oversized_answer_is_an_error() {
+        let torn =
+            "HTTP/1.1 200 OK\r\ncontent-length: 500\r\nconnection: close\r\n\r\n{\"acc".to_owned();
+        let (url, _) = endpoint(torn).await;
+        let err = refresh_at(&client(), &spec(url), &session(), NOW)
+            .await
+            .expect_err("torn");
+        assert_eq!(err.class(), "http");
+        // Exactly the cap is read; one byte more is an error.
+        let pad = |n: usize| format!(r#"{{"error":"x","pad":"{}"}}"#, "p".repeat(n));
+        let fixed = pad(0).len();
+        let (url, _) = endpoint(json("500 Server Error", "", &pad(ANSWER_LIMIT - fixed))).await;
+        let err = refresh_at(&client(), &spec(url), &session(), NOW)
+            .await
+            .expect_err("status");
+        assert!(format!("{err}").contains("status 500"), "{err}");
+        let (url, _) = endpoint(json("500 Server Error", "", &pad(ANSWER_LIMIT - fixed + 1))).await;
+        let err = refresh_at(&client(), &spec(url), &session(), NOW)
+            .await
+            .expect_err("over the cap");
+        assert!(
+            format!("{err}").contains("more than this tool reads"),
+            "{err}"
+        );
     }
 
     #[test]
