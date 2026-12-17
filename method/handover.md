@@ -8,17 +8,17 @@ Do this after [test.md](test.md). The template already holds README.md, SETUP.md
 - Backticks for every command, file and example question.
 - Never write "unofficial". Say what the tool does. Keep "Not affiliated with or endorsed by …" and "Use at your own risk".
 - Write only commands and steps the tool has. Do not invent a URL. For `FILL-github-user`, see [No repository yet](#no-repository-yet).
-- Delete every `<!-- FILL ... -->` comment. At the end, `grep -rn FILL .` and `grep -rni unofficial .` print nothing.
+- Delete every `<!-- FILL ... -->` comment. At the end, `grep -rn FILL . --exclude-dir=target --exclude-dir=evidence` and `grep -rni unofficial .` print nothing.
 
 ## No repository yet
 
 The founder's tools stay local until they say otherwise, so there may be no GitHub URL. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
 - **README.md:** the two "with an agent" blocks say "by following `SETUP.md` in `<absolute path of the tool's folder>`" and "`UPDATE.md` in" the same folder. The first install step is `cd <that path>`, not `git clone`.
 - **SETUP.md:** step 3 says "The code is in `<that path>`; use it", and the last line points at `UPDATE.md` there. The later `~/<name>` paths become that path.
-- **UPDATE.md:** with no remote, `git fetch origin main` fails and `update` cannot report a newer build. Replace steps 1 to 3 with "the folder you were given, on branch `main`; the user copies the new folder over it", keep step 4 (`make install`), and drop the GitHub SETUP link. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."
+- **UPDATE.md:** with no remote, `git fetch origin main` and `update --apply` cannot work. Delete the "Quick path" and steps 1 to 3 (the template marks them), say "the folder you were given, on branch `main`; the user copies the new folder over it", keep step 4 (`make install`, run from that folder with a `cd`), and drop the GitHub SETUP link. Update `UPDATE_STEPS` in the api crate's `lib.rs` to match. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."
 - Add the remote later and these lines change to the GitHub form.
 
-Either way, `grep -rn FILL .` prints nothing.
+Either way, the FILL grep prints nothing.
 
 ## README.md
 
@@ -26,7 +26,7 @@ Sections in this order (the template has them):
 
 1. **`# <name>` and one paragraph,** wrapped at about 78 columns. It says the tool is a command-line tool and MCP server for the app, names `<name>` and lists concretely what it reads, says `<name>-mcp` gives the same tools to an agent with two example questions in backticks, and ends with what it never does ("it only reads: nothing is ever sent, booked or changed").
 2. **Set it up with an agent / Update it with an agent.** A one-sentence block pointing at SETUP.md, then one pointing at UPDATE.md, then a line on `<name> update` and `update --apply`.
-3. **`## Use at your own risk`.** Four bullets: you need permission from the app's owner to read it this way with your own sign-in; you follow the app's terms; what it reads is for your own use only; you use it entirely at your own risk. Fill in who the owner is; if you cannot tell, write "the owner of <App>".
+3. **`## Use at your own risk`.** Four bullets: you need permission from the app's owner to read it this way with your own sign-in; you follow the app's terms; what it reads is for your own use only; you use it entirely at your own risk. Fill in who the owner is; if you cannot tell, write "the owner of <App>". If an institution runs the app for its users, write for example "the app's maker and the organisation that runs your site".
 4. **`## Requirements`.** macOS or Linux, `rust`, Google Chrome (for sign-in), an account with the app. Add what the tool really needs, nothing else.
 5. **`## To install`.** Steps, each a caption in sentence case with no full stop, then one `bash` block: clone, `make setup-signing && make install`, `<name> auth login`, one or two first real commands with a sample of their output, `<name> mcp install --client claude`. Sample output is invented or scrubbed, never live account data.
 6. **`## Commands`.** One line on `--json`, then one bullet per command: `` `cmd <args>`: what it does. `` Keep the last three bullets: `auth login | status | logout`, `mcp install --client claude|codex|cursor` with `update [--apply]`, and `--help`.

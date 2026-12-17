@@ -26,17 +26,17 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 
 A debug build keeps the session in 0600 files in an owner-only folder instead of the Keychain when `W2T_TEST_STORE_DIR` is set. Release builds, which `make install` makes, do not contain it.
 
-- Seed it in a test with `SessionStore::test_store(TOOL, &dir)`, and give the child process the variable with `Command::env`, as `startup.rs` does. `dir` must exist with mode 0700.
+- Seed it in a test with `SessionStore::test_store(TOOL, &dir)`, and give the child process both `W2T_TEST_STORE_DIR` and `W2T_KEYCHAIN_ACCOUNT` (`store.account()`) with `Command::env`, as the seeded test in `startup.rs` does. `dir` must exist with mode 0700.
 - Use it in tests only. Never `export` it, put it in a shell profile, the Makefile or a script, and never set it for a real run. Seed only invented cookies.
 
 ## 4. Run each command for real
 
 This uses the user's real account and Keychain. Ask first, and say what you will run.
 
-1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks. Check `<name> --version` shows a commit.
+1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks, and macOS may ask again after each `make install`. A read that hangs with no output is usually that dialog waiting: ask the user to answer it (Always Allow), and do not retry in a loop. Check `<name> --version` shows a commit.
 2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 2) before a second try. Otherwise report the error text and its `next`, once.
 3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
-4. **Run every read once** with `--json`, using inputs from a list call. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+4. **Run every read once** with `--json`, using inputs from a list call. Send each read's output only where it is needed, and report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
 5. **Check each result:**
    - the fields match the app. Ask the user to compare one item with what the app shows them;
    - third-party text results carry `untrusted_text: true`;

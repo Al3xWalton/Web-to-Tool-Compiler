@@ -16,6 +16,7 @@ For each candidate:
    - What differs between the two is an argument.
    - What stays the same is the endpoint and its fixed parameters.
    - A value that changes on every request with no input behind it is a nonce or a token. Never copy it. Find where it comes from, or drop the operation.
+   A read with no `{id}` (a list, `.../self/...`) has no A/B/C: one observation is enough, and the real run ([test.md](test.md)) checks it. When variants of one endpoint differ only by optional query keys, take the plainest that returns what is needed, then the most-seen. A read taken from the app's documented options ([investigate.md](investigate.md)) is marked "from docs" and is checked the same way.
 2. Take a third input and predict the request and the answer's shape. Check the prediction against what the app does.
 3. If the third input fails the prediction, you have not understood the operation. Look again, or drop it.
 
@@ -32,6 +33,7 @@ Keep one short table per tool in `evidence/operations.md` in the tool's folder, 
 - `Index pattern, count` is the endpoint's pattern and count from `index.md`, such as `/api/notes/{id}`, 3. Inputs 1 and 2 teach it; a count below 3 means input 3 was never seen.
 - `Answer fields` come from the endpoint's layout in the index.
 - An endpoint with no layout in the index (not 2xx JSON, or 5 MB or more) has method, URL and status only. Write "shape from the real run" under `Answer fields`, for example `GET /api/me/courses, 200, shape from the real run`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
+- An option read from the app's API docs, not seen in the index, is marked "from docs" in `Request`, and is not a checked operation until the real run.
 - A read you could not observe gets a row too, with "not observed" in every input column, so it stays off the list ([step 1](#1-list-the-candidate-reads)).
 - One more row for a who-am-I read, or "none" if the app has no read that returns the signed-in account's name or id.
 - The table holds shapes and example ids, not account data. If a row needs real values to make sense, keep them in the table only because it is outside git.

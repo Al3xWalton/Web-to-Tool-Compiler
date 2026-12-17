@@ -59,7 +59,7 @@ You may run `cargo` and `git` in the tool's folder, and `method/new-tool.sh`.
 
 - `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test` pass.
 - Every read was run once from the CLI after the user signed in, and every MCP tool was called once, or [test.md](test.md)'s report says which were not.
-- README.md, SETUP.md and UPDATE.md have no `FILL` left (`grep -rn FILL .` prints nothing).
+- README.md, SETUP.md and UPDATE.md have no `FILL` left (`grep -rn FILL . --exclude-dir=target --exclude-dir=evidence` prints nothing).
 - You reported to the user as [handover.md](handover.md) says.
 
 When a step fails twice for the same reason, stop and tell the user what is wrong.

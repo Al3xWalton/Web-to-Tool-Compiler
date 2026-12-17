@@ -26,10 +26,10 @@ cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--or
 - `--max-pages` caps the pages explored (default 150, at most 500). `--keep-open` keeps recording after the exploring until the user closes the window. `--no-crawl` is the old manual mode: the user browses.
 - It opens a visible Chrome on a throwaway profile. It refuses to start if the profile folder is left over from a failed run.
 
-Before you start it, tell the user exactly what to do:
+Suggest `--max-pages 40` for a first crawl. Before you start it, tell the user exactly what to do:
 
 1. Sign in yourself. You do the password and MFA; I never see them.
-2. Opening a page counts as viewing it, so the app may mark items read or log the visits.
+2. The crawl opens pages as you: the app logs the visits, and may mark items read or open tool launches. It never clicks or submits.
 3. Leave the window alone. It says "Signed in. Exploring the app" and then, when done, "Finished exploring"; Chrome closes by itself.
 
 It visits up to 3 pages of each kind (by URL pattern), about one a second. When it finishes it prints `Wrote <dir>/index.json and index.md: N endpoints from M pages.`
@@ -40,18 +40,21 @@ Use `--keep-open` when the reads the tool needs sit behind buttons. After "Finis
 
 Read `evidence/index.md`, and `index.json` for detail. `index.md` has:
 - the app origins and the pages visited (with counts, sign-in pages marked);
-- an endpoints table: method, URL pattern (ids are `{id}`, query values are types), count, statuses and type;
-- shapes: each JSON endpoint's layout, such as `{id: number, name: string}`, and its query keys;
+- an endpoints table: method, URL pattern (ids are `{id}`; a query value is a type such as `{int}`, but a short plain word such as `active` is kept as written), count, statuses and type;
+- shapes: each JSON endpoint's layout, such as `{id: number, name: string}`, and its query keys. Long layouts are cut with "…" in `index.md`: the full layout is the endpoint's `shape` in `index.json`, a tree of `type` kinds: `object` (`fields`), `map` (an object whose keys were data; only `values`), `array` (`items`), `union` (`variants`), `string` (maybe a `format`), `number`, `bool`, `null`; `unknown` means nothing was seen;
 - under a shape, the request header names the app's scripts sent (never values);
 - who-am-I candidates, selector candidates and other origins.
 
 Take from it:
-- **The reads.** For each candidate read, find the `{id}` pattern the exploring (or the user's clicks) produced with a count of 3 or more: A and B teach the read, C checks it ([operations.md](operations.md)). Record the pattern, count and layout as the row's evidence.
+- **The reads.** For a read with an `{id}`, find the pattern the exploring (or the user's clicks) produced with a count of 3 or more: A and B teach the read, C checks it ([operations.md](operations.md)). A read with no `{id}` (a list, `.../self/...`) needs a count of 1; the real run checks it. Several variants of one endpoint that differ only by optional query keys: take the plainest that returns what is needed, then the most-seen. Record the pattern, count and layout as the row's evidence.
+- **Documented options.** Before declaring a field unreadable, you may look up the documented options (an include or expand value, a filter) of an endpoint **already in the index** in the app's public API docs. Never use docs to add an endpoint. Mark the row "from docs" and confirm it in the real run.
 - **Request headers.** Headers listed for a read show what the app's scripts send. A token-like one such as `x-csrf-token` or `authorization` means the tool may need the same: read where it comes from (a cookie, a page value) before building.
 - **The who-am-I read.** The first who-am-I candidate whose layout holds the account's name or id. None listed means the app has none: say so in the table ([build.md](build.md)).
-- **The signed-in selector.** The plainest candidate: an id first (`#…`), then a tag with an attribute, then a bare tag. A candidate is on most signed-in pages (80% or more) and on no sign-in page; prefer the highest share, then the plainest. The user's first `auth login` proves it ([test.md](test.md)). With no candidates, run again with `--keep-open`.
+- **The signed-in selector.** The plainest candidate: an id first (`#…`), then a tag with an attribute, then a bare tag. A candidate is on most signed-in pages (80% or more) and on no sign-in page; prefer the highest share, then the plainest. When several share the top share, prefer an id that belongs to the app's own frame (header or navigation) over a content id. A sign-in page on the app's own host is kept out only by `--sign-in-path`, so give every one. The user's first `auth login` proves it ([test.md](test.md)). With no candidates, run again with `--keep-open`.
 - **`cookie_urls`.** The app's origin, plus any other origin the reads use ([build.md](build.md)).
 - **Other origins.** Their counts show whether the app's API lives elsewhere. If a large count looks like the app's own API, run again with `--origin` for it. Never guess it.
+
+- **Risky pages.** Scan "Pages visited" for verbs such as take, start, launch, submit, report, confirm, delete, duplicate and login. Tell the user about each: the skip-list cannot be complete.
 
 ## 3. Gaps
 
@@ -69,10 +72,6 @@ Take from it:
 
 - A new tab's first request can be missed: the indexer notices tabs by listing them every 250 ms.
 - Landmarks (selector candidates) are read 500 ms after a page loads, so a late-drawing element is missed.
-- Only 2xx JSON under 5 MB gets a layout.
-- Writes are recorded but never exercised.
 - Real MFA, CSRF tokens and cookie rotation are untried.
-- Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.
 - Exploration follows links only; anything behind a button or form is missed unless the user clicks it with `--keep-open`.
-- The skip-list of risky link words cannot be complete: an app can change something on a plain page visit. Use --max-pages to keep a first crawl small.
 - Only the pages visited are listed: up to 3 per kind, `--max-pages` in all, and a session that ends stops the exploring (the index says why in `crawl.stopped_because`).

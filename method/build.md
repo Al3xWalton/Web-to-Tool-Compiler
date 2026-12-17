@@ -6,7 +6,7 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 
 [README.md](README.md) step 1 made the tool's folder. In it:
 
-1. `grep -rn FILL .` lists every place that needs the app. Repeat it as you work; it must print nothing at the end.
+1. `grep -rn FILL . --exclude-dir=target --exclude-dir=evidence` lists every place that needs the app. Repeat it as you work; it must print nothing at the end.
 2. The template ships one example read, `whoami`. Replace it; do not keep it unless the app really has it.
 
 ## 2. Write in this order
@@ -14,7 +14,7 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 1. **The client and the session** (`crates/<name>-api/src/lib.rs`, `client.rs`).
    - `DEFAULT_URL` is already the URL you gave `new-tool.sh`; change it only if that was wrong. The base URL can be overridden with `<NAME>_URL`.
    - `Session` holds the user's display name (`Option`, `None` if the app has no who-am-I read, see below), the cookies and `expires_at`. The expiry belongs in the session so `auth status` can show it. `Session::new` sets `expires_at` to the earliest cookie expiry; cookies with no expiry (browser-session cookies) leave it `None`, and `auth status` says the end is not known. That is the default: only if the app's sessions have a fixed length, set it to login time plus that length.
-   - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none, delete the call in the CLI's `auth login`, save `Session::new(None, ..)` and print "Signed in."; remove `whoami` from `READ_TOOLS` and the server too.
+   - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none, four places change: the CLI's `auth login` (drop the `whoami` call, save `Session::new(None, ..)`, print "Signed in." with no name instead of `signed_in_line`); `whoami` out of `READ_TOOLS` and the server; the `Whoami` re-export in the api `lib.rs`; and the last assertion in `startup.rs` (the instructions have no "Signed in as" line).
    - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. No error, log line or test output holds a cookie value.
    - `Client` sends `User-Agent: <name>/<version>` and `Accept: application/json` on every request; without a User-Agent some apps' edges answer 403. `Client::get` maps failures to `w2t_kit::error::Error`: 401 and any 3xx redirect (none is followed) are `SessionExpired`; **403 is `Refused` (class `refused`), not an expired session**, with a reason built from facts only (status, content type, `server`, a short error word or the page title); a 404 on an id is `Input`, anything else is `Http`, a changed shape is `Decode`. On 429 or 503 it waits (`Retry-After`, at most 30 s, else 2 s then 4 s) and tries up to 3 times, then says the app is busy. Change it only where the app does something else.
    - **Lists:** `get` reads one JSON value; `get_list` reads a list the app pages with `Link: rel="next"`, following only same-origin links. At 50 pages it fails loudly (`Http`: narrow the request) rather than cutting the list short.
@@ -29,6 +29,8 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
    - The tool's own command tests go in `crates/<name>-cli/tests/cli.rs`, against a fake app ([test.md](test.md)).
 
 Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry, pass the session's expiry or, with no who-am-I read, change `auth login`'s `whoami` call.
+
+**What the index cannot show:** response headers (paging links), body prefixes, value formats such as dates and id kinds, and header values. Confirm each in the real run ([test.md](test.md)). The template client already follows paging links and sends a User-Agent.
 
 ## 3. Patterns every tool follows
 
