@@ -3,9 +3,9 @@
 //! (`tests/support/fake_app.rs`). The CLI (`examples/demo.rs`) is run the
 //! same way. No real account, Keychain item or website is touched.
 //!
-//! `cargo test` builds the examples first. The tool is told to keep its
-//! session in a temporary folder (the kit's debug-only test store), and the
-//! test seeds that folder with `SessionStore::test_store`.
+//! `cargo test` builds the examples before it runs this file. The tool is
+//! told to keep its session in a temporary folder (the kit's debug-only test
+//! store), and the test seeds that folder with `SessionStore::test_store`.
 //!
 //! The real Chrome `auth login` is not run here: the kit's ignored sign-in
 //! test runs `signin::run` headless. This file checks the example's sign-in
@@ -186,7 +186,9 @@ fn is_running(pid: u32) -> bool {
 /// An example binary, found in the `examples` folder of one of this test
 /// executable's parent folders (`target/debug/examples/`; cargo's newer
 /// layout keeps test executables deeper than it used to, so this walks up
-/// rather than counting levels). `cargo test` builds the examples first; this
+/// rather than counting levels). Cargo builds an example before running the
+/// integration tests only when the example has no `test = true` (that would
+/// build it as a test harness instead), so none of them may set it. This
 /// never calls cargo.
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("the test knows its own path");

@@ -90,9 +90,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io
 [[example]]
 name = "demo"
 required-features = ["runtime"]
-# The client in examples/demo_shared/api.rs is shared with demo-mcp; its unit
-# tests run once, here.
-test = true
+# No `test = true`: that would build `demo` only as a test harness, never as
+# the plain binary tests/e2e.rs spawns. The unit tests of the shared client
+# (examples/demo_shared/api.rs) run once, in tests/e2e.rs, which includes it.
 
 [[example]]
 name = "demo-mcp"
