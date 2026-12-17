@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `GET /login` | a sign-in page with a form |
 //! | `POST /login` | sets `demo_sid` (HttpOnly, host-only), redirects to `/notes` |
-//! | `GET /notes` | a page with `#notes` (or a redirect to `/login` when signed out) |
+//! | `GET /notes` | a small single-page app with `#notes` that loads `/api/notes` with `fetch` and shows one note in `#note` on a click, never navigating (or a redirect to `/login` when signed out) |
 //! | `GET /api/me` | `{"name": "Test User"}`, or 401 |
 //! | `GET /api/notes` | a JSON list of notes, or 401 |
 //! | `GET /api/notes/<id>` | one note, or 404 (or 401) |
@@ -44,6 +44,29 @@ fn notes() -> Vec<Value> {
         json!({"id": 3, "title": "Ideas", "body": "Build a tool for every app."}),
     ]
 }
+
+/// The `/notes` page. Like a real single-page app it loads the list with
+/// `fetch` and shows one note on a click, without navigating. Note text goes in
+/// with `textContent`, so a note that reads like an instruction stays text.
+const NOTES_PAGE: &str = r#"<h1>Notes</h1><div id="notes">Loading...</div><div id="note"></div><script>
+const list = document.getElementById('notes');
+const shown = document.getElementById('note');
+fetch('/api/notes').then(r => r.json()).then(notes => {
+  list.textContent = '';
+  for (const n of notes) {
+    const item = document.createElement('div');
+    item.dataset.noteId = n.id;
+    item.textContent = n.title;
+    item.style.cursor = 'pointer';
+    item.addEventListener('click', () => {
+      fetch('/api/notes/' + n.id).then(r => r.json()).then(note => {
+        shown.textContent = note.title + ': ' + note.body;
+      });
+    });
+    list.appendChild(item);
+  }
+});
+</script>"#;
 
 #[derive(Default)]
 struct State {
@@ -248,7 +271,7 @@ fn route(req: &Request, state: &State) -> Response {
                 state.issue()
             )],
         ),
-        ("GET", "/notes") if signed_in => page("<div id=\"notes\">Your notes</div>"),
+        ("GET", "/notes") if signed_in => page(NOTES_PAGE),
         ("GET", "/notes") => redirect("/login", vec![]),
         ("GET", "/api/me") if signed_in => json_response("200 OK", &json!({"name": USER_NAME})),
         ("GET", "/api/notes") if signed_in => json_response("200 OK", &Value::Array(notes())),
@@ -282,4 +305,26 @@ fn handle(mut stream: TcpStream, state: &State) {
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(r.body.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_notes_page_loads_notes_with_fetch() {
+        let state = State::default();
+        let sid = state.issue();
+        let req = |cookie: Option<String>| Request {
+            method: "GET".into(),
+            path: "/notes".into(),
+            cookie,
+        };
+        let page = route(&req(Some(format!("{COOKIE_NAME}={sid}"))), &state).body;
+        assert!(page.contains("id=\"notes\""));
+        assert!(page.contains("fetch('/api/notes')"));
+        assert!(page.contains("textContent"));
+        assert!(!page.contains("innerHTML"));
+        assert_eq!(route(&req(None), &state).status, "303 See Other");
+    }
 }
