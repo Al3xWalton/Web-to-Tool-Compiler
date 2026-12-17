@@ -971,7 +971,7 @@ fn request_header_names_are_kept_capped_and_never_their_values() {
     assert!(json.contains("\"request_headers\""), "{json}");
     assert!(md.contains("Request headers: `accept`, `authorization` (the app's scripts send this; the tool may need it), `x-demo-token` (the app's scripts send this; the tool may need it), `x-ok`"), "{md}");
     assert!(md.contains(
-        "Header, cookie and storage values are read in memory only, to find where a header's value comes from; no value is stored."
+        "Header, cookie, storage and query values are read in memory only, to find where a header or query value comes from; no value is stored."
     ));
     assert!(md.contains("JSON is recorded from every origin the app's pages call."));
     for text in [&json, &md] {
@@ -1270,4 +1270,104 @@ fn a_key_with_a_newline_never_reaches_the_markdown() {
 fn every_value_in_the_markdown_loses_control_characters() {
     assert_eq!(super::cell("a\nb\r\tc\u{1b}[0m|`d"), "abc[0md");
     assert_eq!(super::cell("plain text"), "plain text");
+}
+
+/// A request with its query values hashed, as the recorder gives it.
+fn request_with_query(b: &mut IndexBuilder, url: &str, resource_type: &str, json: Option<&Value>) {
+    let hashes = sources::query_hashes(&b.hasher(), url);
+    b.request_with_query(
+        "GET",
+        url,
+        resource_type,
+        200,
+        Some("text/plain"),
+        json,
+        !hashes.is_empty(),
+    );
+    b.explain_query("GET", url, &hashes);
+}
+
+#[test]
+fn query_values_get_sources_and_an_unexplained_sign_in_request_is_dropped() {
+    let mut b = builder();
+    b.storage([(
+        "localStorage",
+        "00000000-1111-2222-3333-444444444444.abcd-login.example.com-account",
+        r#"{"username":"zq.person@example.com"}"#,
+    )]);
+    let settings = format!("{APP}/settings.json");
+    b.request(
+        "GET",
+        &settings,
+        "Fetch",
+        200,
+        Some("application/json"),
+        Some(&json!({"sso": {"clientId": "zq-client-77", "apiScope": "api.read.zq"}})),
+    );
+    let sign_in = "https://login.o123.example.net/authorize";
+    request_with_query(
+        &mut b,
+        &format!("{sign_in}?client_id=zq-client-77&scope=openid%20api.read.zq"),
+        "Fetch",
+        None,
+    );
+    // Another origin's image, a tracking-style request with a value that
+    // matches nothing: not kept.
+    request_with_query(
+        &mut b,
+        "https://ads.example.net/pixel?id=zq-unmatched-value",
+        "Document",
+        None,
+    );
+    request_with_query(
+        &mut b,
+        &format!("{API}/api/v2/items?account=zq.person"),
+        "XHR",
+        Some(&json!([{"id": 1}])),
+    );
+    let idx = b.finish();
+    assert!(
+        idx.endpoints.iter().all(|e| !e.origin.contains("ads.")),
+        "{:?}",
+        idx.endpoints
+    );
+    let auth = idx
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/authorize")
+        .expect("the sign-in request is listed");
+    assert_eq!(auth.origin, "https://login.{n}.example.net");
+    assert_eq!(
+        auth.query_sources["client_id"][0].source.path.as_deref(),
+        Some("$.sso.clientId")
+    );
+    assert_eq!(auth.query_sources["scope"][0].part, Some(2));
+    let items = idx
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/api/v2/items")
+        .expect("items");
+    let account = &items.query_sources["account"][0];
+    assert_eq!(account.source.derived.as_deref(), Some("before @"));
+    let md = idx.to_markdown();
+    assert!(
+        md.contains("- query `account` \u{2190} localStorage `{id}.abcd-login.example.com-account` field `username` (before @)"),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!(
+            "- query `scope` (part 2) \u{2190} json `GET {APP}/settings.json` field `sso.apiScope`"
+        )),
+        "{md}"
+    );
+    let all = format!("{}{md}", serde_json::to_string(&idx).expect("json"));
+    for value in [
+        "zq.person",
+        "zq-client-77",
+        "api.read.zq",
+        "zq-unmatched-value",
+        "openid",
+    ] {
+        assert!(!all.contains(value), "{value}");
+    }
 }

@@ -155,6 +155,9 @@ fn assert_no_values(dir: &Path) {
             "First note",
             "Second note",
             "u12345",
+            "demo-client-77",
+            "zq.person",
+            "api.read.zq",
         ] {
             assert!(!text.contains(value), "{file} holds {value:?}");
         }
@@ -389,6 +392,36 @@ fn assert_value_sources(json: &serde_json::Value, out: &Path, base: &str) -> Tes
     assert_eq!(key["where"], format!("GET {base}/settings.json"), "{items}");
     assert_eq!(key["path"], "$.api.gatewayKey", "{items}");
     assert!(key.get("scheme").is_none(), "{items}");
+    // Query values: the account is the part of a storage field before `@`.
+    let account = &items["query_sources"]["account"][0];
+    assert_eq!(account["source"]["kind"], "storage", "{items}");
+    assert_eq!(account["source"]["area"], "localStorage", "{items}");
+    assert_eq!(account["source"]["path"], "$.username", "{items}");
+    assert_eq!(account["source"]["derived"], "before @", "{items}");
+    assert!(account.get("part").is_none(), "{items}");
+    // The sign-in request, on the second origin: its client id and scope come
+    // from the public settings.
+    let authorize = json["endpoints"]
+        .as_array()
+        .and_then(|all| {
+            all.iter().find(|e| {
+                e["method"] == "GET" && e["path"] == "/authorize" && e["origin"] == api.as_str()
+            })
+        })
+        .ok_or_else(|| format!("no GET {api}/authorize: {}", json["endpoints"]))?;
+    let client = &authorize["query_sources"]["client_id"][0]["source"];
+    assert_eq!(client["kind"], "json", "{authorize}");
+    assert_eq!(client["where"], format!("GET {base}/settings.json"));
+    assert_eq!(client["path"], "$.sso.clientId", "{authorize}");
+    let scope = authorize["query_sources"]["scope"]
+        .as_array()
+        .and_then(|all| all.iter().find(|s| s["part"] == 2))
+        .ok_or_else(|| format!("no scope part 2: {authorize}"))?;
+    assert_eq!(scope["source"]["path"], "$.sso.apiScope", "{authorize}");
+    assert!(
+        authorize["query_sources"].get("redirect_uri").is_none(),
+        "{authorize}"
+    );
     // The layouts of the two storage entries, never their values.
     let storage = json["storage"].as_array().ok_or("no storage list")?;
     for kind in ["accesstoken", "refreshtoken"] {
@@ -407,8 +440,16 @@ fn assert_value_sources(json: &serde_json::Value, out: &Path, base: &str) -> Tes
         .find(|l| l.starts_with("- `authorization` \u{2190} "))
         .ok_or_else(|| format!("no authorization source line: {md}"))?;
     eprintln!("sample: {line}");
+    for want in [
+        "- query `account` \u{2190} localStorage `{id}.abcd-login.example.com-account` field `username` (before @)",
+        "- query `client_id` \u{2190} json `GET ",
+        "- query `scope` (part 2) \u{2190} json `GET ",
+    ] {
+        assert!(md.lines().any(|l| l.starts_with(want)), "{want}: {md}");
+    }
     for l in md.lines().filter(|l| {
-        l.starts_with("- `x-gateway-key` \u{2190} ")
+        l.starts_with("- query `")
+            || l.starts_with("- `x-gateway-key` \u{2190} ")
             || l.starts_with("- sessionStorage `")
             || l.starts_with("- localStorage `")
     }) {
@@ -601,22 +642,47 @@ async fn index_run_gives_up_when_nobody_signs_in() -> TestResult {
     let lines = std::cell::RefCell::new(Vec::<String>::new());
     let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
     let user = async |_: &Browser, _: &Page| {};
-    let summary = tokio::time::timeout(
+    let result = tokio::time::timeout(
         Duration::from_secs(60),
         index::flow::run_with_user(&options, progress, user),
     )
-    .await??;
-    let crawl = summary.crawl.clone().expect("a crawl summary");
-    assert_eq!(crawl.stopped_because, CrawlEnd::NoSignIn, "{crawl:?}");
-    assert_eq!(crawl.pages_visited, 0);
+    .await?;
+    // A missed sign-in is a failure, not a quiet success.
+    let error = result.expect_err("no sign-in must be an error");
+    let failure = error.failure("w2t-index");
+    assert_eq!(failure.class, "index");
+    assert!(failure.reason.contains("nothing was explored"), "{failure}");
+    assert!(
+        failure.reason.contains("sign-in path on the app"),
+        "{failure}"
+    );
+    assert!(
+        failure.next.contains("this is a w2t gap to report"),
+        "{failure}"
+    );
     assert!(
         lines
             .borrow()
             .iter()
-            .any(|l| l.starts_with("No signed-in page")),
+            .any(|l| l.starts_with("No signed-in page"))
+            && lines
+                .borrow()
+                .iter()
+                .any(|l| l.starts_with("NOTHING WAS EXPLORED")),
         "{:?}",
         lines.borrow()
     );
+    // The signed-out index was still written, with what the window showed.
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
+    assert_eq!(json["crawl"]["stopped_because"], "no_sign_in", "{json}");
+    assert_eq!(json["crawl"]["pages_visited"], 0);
+    assert_eq!(
+        json["crawl"]["last_seen"]["where"], "sign-in path on the app",
+        "{json}"
+    );
+    assert!(json["crawl"]["last_seen"]["password_field"].is_null());
+    assert!(out.join("index.md").exists());
     assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
     app.stop();
     std::fs::remove_dir_all(&dir)?;

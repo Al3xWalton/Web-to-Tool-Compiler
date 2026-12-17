@@ -15,6 +15,14 @@
 //!   storage key pattern or a cookie name), a JSON path with array indices as
 //!   `[]`, and the scheme (`Bearer`) that was in front of the value.
 //!
+//! **Query values** are explained the same way: the value of a query key on a
+//! `fetch`/`XHR` or a page load (any origin) is hashed at once, whole and, if
+//! it holds several space-separated words (`scope`), part by part, and matched
+//! against the same sources. Keys that can carry free text or a secret are
+//! never hashed (see [`super::pattern::query_pairs_for_hashing`]). For a source
+//! value that looks like an e-mail address, the part before `@` is hashed too,
+//! described as the same source "before @".
+//!
 //! Names that could carry data (a storage key with ids in it, a cookie name)
 //! go through [`key_pattern`]; a JSON key that is not a plain field name
 //! becomes `{key}` in a path.
@@ -28,9 +36,18 @@ use serde_json::Value;
 
 use super::shape::{self, Shape};
 
-/// A value shorter than this many characters is never compared: too short to
-/// be a token, and likely to match by chance.
-const MIN_LEN: usize = 8;
+/// A source value or query value shorter than this many characters is never
+/// compared: an account number can be short, anything shorter would match by
+/// chance.
+const MIN_LEN: usize = 6;
+/// A header value shorter than this is never compared: too short to be a token.
+const HEADER_MIN_LEN: usize = 8;
+/// Distinct query keys (method, pattern, key) explained at most.
+const MAX_QUERY_KEYS: usize = 20_000;
+/// Query values kept (hashed) per key.
+const MAX_QUERY_VALUES: usize = 8;
+/// Space-separated parts of one query value hashed at most.
+const MAX_PARTS: usize = 12;
 /// Distinct hashed source values kept; more are counted.
 const MAX_HASHES: usize = 50_000;
 /// Descriptions kept per hash.
@@ -88,6 +105,21 @@ pub struct Source {
     /// The scheme word that stood in front of the header value (`Bearer`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
+    /// How the compared text was derived from the stored value: `before @`
+    /// for the part of an e-mail-like value in front of the `@`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived: Option<String>,
+}
+
+/// Where one query value, or one space-separated part of it, came from.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct QuerySource {
+    /// The 1-based part of a value made of several space-separated parts;
+    /// absent for the value as a whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+    /// Where it came from.
+    pub source: Source,
 }
 
 /// One browser-storage entry's layout: area, key pattern and value shape.
@@ -114,12 +146,27 @@ pub struct HeaderHash {
 /// Method, `origin/path` pattern, header name.
 type HeaderKey = (String, String, String);
 
+/// A query value, hashed whole and part by part. The value itself is gone.
+pub struct QueryHash {
+    /// The query key as the index shows it.
+    pub key: String,
+    /// The hash of the whole value.
+    pub whole: Option<u64>,
+    /// `(1-based index, hash)` of each part of a value of several
+    /// space-separated parts.
+    pub parts: Vec<(usize, u64)>,
+}
+
+/// What is kept of a query value: its hashes, under (method, pattern, key).
+type QueryHashes = (Option<u64>, Vec<(usize, u64)>);
+
 /// Hashes of candidate sources and of header values, and the matching.
 pub struct Sources {
     hasher: RandomState,
     by_hash: HashMap<u64, Vec<Source>>,
     skipped: u64,
     explained: BTreeMap<HeaderKey, Vec<(u64, Option<&'static str>)>>,
+    query_explained: BTreeMap<HeaderKey, Vec<QueryHashes>>,
     storage: BTreeMap<(String, String), Shape>,
     storage_overflow: BTreeSet<(String, String)>,
 }
@@ -138,6 +185,7 @@ impl Sources {
             by_hash: HashMap::new(),
             skipped: 0,
             explained: BTreeMap::new(),
+            query_explained: BTreeMap::new(),
             storage: BTreeMap::new(),
             storage_overflow: BTreeSet::new(),
         }
@@ -165,10 +213,20 @@ impl Sources {
         }
     }
 
-    fn note_str(&mut self, value: &str, source: impl FnOnce() -> Source) {
+    /// Hashes `value` as coming from `source()`. A value that looks like an
+    /// e-mail address is also hashed without its domain.
+    fn note_str(&mut self, value: &str, source: impl Fn() -> Source) {
         if value.chars().count() >= MIN_LEN {
             let hash = self.hasher.hash_one(value);
             self.note(hash, source());
+        }
+        if let Some(local) = email_local(value)
+            && local.chars().count() >= MIN_LEN
+        {
+            let hash = self.hasher.hash_one(local);
+            let mut derived = source();
+            derived.derived = Some("before @".to_owned());
+            self.note(hash, derived);
         }
     }
 
@@ -183,6 +241,7 @@ impl Sources {
                 where_: where_.clone(),
                 path: Some(json_path.clone()),
                 scheme: None,
+                derived: None,
             });
         }
     }
@@ -195,6 +254,7 @@ impl Sources {
             where_: key_pattern(name),
             path: None,
             scheme: None,
+            derived: None,
         });
     }
 
@@ -218,6 +278,7 @@ impl Sources {
                         where_: pattern.clone(),
                         path: Some(json_path.clone()),
                         scheme: None,
+                        derived: None,
                     });
                 }
                 Shape::of(value)
@@ -229,6 +290,7 @@ impl Sources {
                     where_: pattern.clone(),
                     path: Some("$".to_owned()),
                     scheme: None,
+                    derived: None,
                 });
                 Shape::String { format: None }
             }
@@ -261,6 +323,60 @@ impl Sources {
             }
             list.push(item);
         }
+    }
+
+    /// Remembers the hashed query values of one request to a recorded
+    /// endpoint. `pattern` is `origin/path`.
+    pub fn add_query(&mut self, method: &str, pattern: &str, values: &[QueryHash]) {
+        for q in values {
+            let key = (method.to_owned(), pattern.to_owned(), q.key.clone());
+            if !self.query_explained.contains_key(&key)
+                && self.query_explained.len() >= MAX_QUERY_KEYS
+            {
+                continue;
+            }
+            let list = self.query_explained.entry(key).or_default();
+            let item = (q.whole, q.parts.clone());
+            if list.contains(&item) {
+                continue;
+            }
+            if list.len() >= MAX_QUERY_VALUES {
+                list.remove(0);
+            }
+            list.push(item);
+        }
+    }
+
+    /// Where the values of the query key `key` on `method` `pattern` came
+    /// from: for the whole value and for each part, the match that is first by
+    /// kind, then where and path. Whole first, then parts in order.
+    pub fn explain_query(&self, method: &str, pattern: &str, key: &str) -> Vec<QuerySource> {
+        let id = (method.to_owned(), pattern.to_owned(), key.to_owned());
+        let Some(items) = self.query_explained.get(&id) else {
+            return Vec::new();
+        };
+        let mut best: BTreeMap<Option<usize>, Source> = BTreeMap::new();
+        let mut consider = |part: Option<usize>, hash: u64| {
+            for found in self.by_hash.get(&hash).into_iter().flatten() {
+                match best.get(&part) {
+                    Some(b) if b <= found => {}
+                    _ => {
+                        best.insert(part, found.clone());
+                    }
+                }
+            }
+        };
+        for (whole, parts) in items {
+            if let Some(hash) = whole {
+                consider(None, *hash);
+            }
+            for (index, hash) in parts {
+                consider(Some(*index), *hash);
+            }
+        }
+        best.into_iter()
+            .map(|(part, source)| QuerySource { part, source })
+            .collect()
     }
 
     /// Where the value of `header` on `method` `pattern` came from: the match
@@ -317,7 +433,7 @@ pub fn header_hashes(
             continue;
         };
         let (scheme, rest) = split_scheme(value);
-        if rest.chars().count() >= MIN_LEN {
+        if rest.chars().count() >= HEADER_MIN_LEN {
             out.push(HeaderHash {
                 name,
                 hash: hasher.hash_one(rest),
@@ -326,6 +442,54 @@ pub fn header_hashes(
         }
     }
     out
+}
+
+/// Hashes the query values of a request URL that can be compared (see
+/// [`super::pattern::query_pairs_for_hashing`]); at least [`MIN_LEN`]
+/// characters, whole or per part. The values are read here and dropped: only
+/// the key and hashes come out.
+pub fn query_hashes(hasher: &RandomState, url: &str) -> Vec<QueryHash> {
+    let Some(pairs) = super::pattern::query_pairs_for_hashing(url) else {
+        return Vec::new();
+    };
+    let mut out: Vec<QueryHash> = Vec::new();
+    for (key, value) in pairs {
+        let whole = (value.chars().count() >= MIN_LEN).then(|| hasher.hash_one(value.as_str()));
+        let words: Vec<&str> = value.split(' ').filter(|w| !w.is_empty()).collect();
+        let parts: Vec<(usize, u64)> = if words.len() > 1 {
+            words
+                .iter()
+                .take(MAX_PARTS)
+                .enumerate()
+                .filter(|(_, w)| w.chars().count() >= MIN_LEN)
+                .map(|(i, w)| (i + 1, hasher.hash_one(*w)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if whole.is_none() && parts.is_empty() {
+            continue;
+        }
+        // A repeated key (`a[]=x&a[]=y`) keeps its first value only.
+        if out.iter().any(|q| q.key == key) {
+            continue;
+        }
+        out.push(QueryHash { key, whole, parts });
+    }
+    out
+}
+
+/// The part before the `@` of an e-mail-like value: one `@`, no white space,
+/// something in front of it and a dot in the domain.
+fn email_local(value: &str) -> Option<&str> {
+    let (local, domain) = value.split_once('@')?;
+    let ok = !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !value.chars().any(char::is_whitespace);
+    ok.then_some(local)
 }
 
 /// A leading `Bearer `, `Basic ` or `Token ` (any case) split from the rest.
@@ -913,6 +1077,163 @@ mod tests {
         );
         for secret in secrets {
             assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    fn query(sources: &mut Sources, method: &str, pattern: &str, url: &str) {
+        let hashes = query_hashes(&sources.hasher(), url);
+        sources.add_query(method, pattern, &hashes);
+    }
+
+    #[test]
+    fn a_query_value_is_explained_whole_and_part_by_part() {
+        let mut s = Sources::new();
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/settings.json",
+            &json!({"sso": {"clientId": "zq-client-77", "apiScope": "api.read.zq"}}),
+        );
+        query(
+            &mut s,
+            "GET",
+            "https://b.example/authorize",
+            "https://b.example/authorize?client_id=zq-client-77&scope=openid%20api.read.zq&x=ab",
+        );
+        let id = s.explain_query("GET", "https://b.example/authorize", "client_id");
+        assert_eq!(id.len(), 1);
+        assert_eq!(id[0].part, None);
+        assert_eq!(id[0].source.path.as_deref(), Some("$.sso.clientId"));
+        // The whole scope matches nothing, its second part does.
+        let scope = s.explain_query("GET", "https://b.example/authorize", "scope");
+        assert_eq!(scope.len(), 1, "{scope:?}");
+        assert_eq!(scope[0].part, Some(2));
+        assert_eq!(scope[0].source.path.as_deref(), Some("$.sso.apiScope"));
+        // A value under six characters is not compared; `+` is a space.
+        assert!(
+            s.explain_query("GET", "https://b.example/authorize", "x")
+                .is_empty()
+        );
+        let plus = query_hashes(&s.hasher(), "https://b.example/a?scope=openid+api.read.zq");
+        assert_eq!(plus[0].parts.len(), 2);
+        assert!(
+            s.explain_query("POST", "https://b.example/authorize", "client_id")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn short_query_values_of_six_characters_are_compared() {
+        let mut s = Sources::new();
+        s.add_cookie("who", "ab1234");
+        query(
+            &mut s,
+            "GET",
+            "https://a.example/api",
+            "https://a.example/api?n=ab1234",
+        );
+        assert_eq!(
+            s.explain_query("GET", "https://a.example/api", "n").len(),
+            1
+        );
+        let none = query_hashes(&s.hasher(), "https://a.example/api?n=ab123");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_part_of_an_email_before_the_at_sign_is_a_derived_source() {
+        let mut s = Sources::new();
+        s.add_storage(
+            "localStorage",
+            "a-account",
+            &json!({"username": "zq.person@example.com"}).to_string(),
+        );
+        s.add_cookie("mail", "cookie.person@example.com");
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/me",
+            &json!({"mail": "json.person@example.com", "text": "not an email@ at all"}),
+        );
+        // An e-mail-like value is hashed whole and without its domain.
+        let mut t = Sources::new();
+        t.add_cookie("mail", "zq.person@example.com");
+        assert_eq!(t.by_hash.len(), 2);
+        let mut t = Sources::new();
+        t.add_cookie("mail", "plain text value");
+        assert_eq!(t.by_hash.len(), 1);
+        query(
+            &mut s,
+            "GET",
+            "https://a.example/api",
+            "https://a.example/api?account=zq.person&b=cookie.person&c=json.person&d=email",
+        );
+        let got = s.explain_query("GET", "https://a.example/api", "account");
+        assert_eq!(got[0].source.derived.as_deref(), Some("before @"));
+        assert_eq!(got[0].source.kind, SourceKind::Storage);
+        assert_eq!(got[0].source.path.as_deref(), Some("$.username"));
+        let c = s.explain_query("GET", "https://a.example/api", "b");
+        assert_eq!(c[0].source.kind, SourceKind::Cookie);
+        assert_eq!(c[0].source.derived.as_deref(), Some("before @"));
+        let j = s.explain_query("GET", "https://a.example/api", "c");
+        assert_eq!(j[0].source.kind, SourceKind::Json);
+        // The part after a stray `@` in free text is no e-mail address.
+        assert_eq!(email_local("not an email@ at all"), None);
+        assert_eq!(email_local("a@b"), None);
+        assert_eq!(email_local("@b.com"), None);
+        assert_eq!(email_local("a@b@c.com"), None);
+        assert_eq!(email_local("person@example.com"), Some("person"));
+    }
+
+    #[test]
+    fn query_keys_that_carry_text_or_secrets_are_never_hashed() {
+        let url = "https://a.example/api?q=zq-search-text&token=zq-token-value&redirect_uri=http%3A%2F%2Fa.example%2F\
+                   &Name=zq-person-name&API_KEY=zq-key-value&UPPER=zq-upper-value&client_id=zq-client-77&a%20b=zq-spaced-key";
+        let keys: Vec<String> = query_hashes(&RandomState::new(), url)
+            .into_iter()
+            .map(|q| q.key)
+            .collect();
+        assert_eq!(keys, vec!["client_id".to_owned()]);
+        // A URL the strict parser refuses gives nothing.
+        assert!(
+            query_hashes(&RandomState::new(), "https://a.example/a?b=zq-value-12\n").is_empty()
+        );
+        assert!(
+            query_hashes(&RandomState::new(), "https://u@a.example/a?b=zq-value-12").is_empty()
+        );
+    }
+
+    #[test]
+    fn no_query_value_is_in_what_the_sources_write() {
+        let mut s = Sources::new();
+        s.add_storage(
+            "localStorage",
+            "a-account",
+            &json!({"username": "zq.person@example.com"}).to_string(),
+        );
+        s.add_json(
+            "GET",
+            "https://a.example",
+            "/s",
+            &json!({"scope": "api.read.zq"}),
+        );
+        query(
+            &mut s,
+            "GET",
+            "https://b.example/authorize",
+            "https://b.example/authorize?account=zq.person&scope=openid%20api.read.zq&other=zq-unmatched-value",
+        );
+        let mut text = String::new();
+        for key in ["account", "scope", "other"] {
+            text.push_str(
+                &serde_json::to_string(&s.explain_query("GET", "https://b.example/authorize", key))
+                    .unwrap(),
+            );
+        }
+        text.push_str(&serde_json::to_string(&s.layouts().0).unwrap());
+        assert!(text.contains("before @"), "{text}");
+        for secret in ["zq.person", "api.read.zq", "zq-unmatched-value", "openid"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
         }
     }
 }

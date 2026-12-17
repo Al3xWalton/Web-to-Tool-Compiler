@@ -218,6 +218,57 @@ fn parse_query(q: &str) -> Vec<(String, QueryValue)> {
         .collect()
 }
 
+/// The query pairs of a URL whose value may be compared with the sources (see
+/// [`super::sources`]): `(key, decoded value)` for each key that is shown as
+/// itself and is not one of [`DATA_KEYS`] (free text or a secret). The values
+/// are raw and exist only to be hashed at once; nothing keeps them. `None`
+/// for a URL [`parse`] refuses.
+pub fn query_pairs_for_hashing(url: &str) -> Option<Vec<(String, String)>> {
+    parse(url)?;
+    let rest = url.split_once("://")?.1.split('#').next()?;
+    let query = rest.split_once('?')?.1;
+    let mut out = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(decoded) = percent_decode(k) else {
+            continue;
+        };
+        if query_key(Some(&decoded)) == "{key}" || is_data_key(&decoded) {
+            continue;
+        }
+        if let Some(value) = decode_value(v) {
+            out.push((decoded, value));
+        }
+    }
+    Some(out)
+}
+
+/// A query value with `+` as a space and `%XX` decoded (UTF-8). `None` on a
+/// bad escape or invalid UTF-8.
+fn decode_value(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = s.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Keys whose values are free text, names or secrets. Compared ignoring case
 /// and any `[]`.
 const DATA_KEYS: [&str; 29] = [

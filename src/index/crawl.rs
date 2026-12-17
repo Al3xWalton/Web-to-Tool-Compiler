@@ -180,6 +180,33 @@ impl CrawlEnd {
     }
 }
 
+/// What the start tab showed the last time the sign-in wait looked at it.
+/// Values-free: where it was, never the address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastSeen {
+    /// `app page`, `sign-in path on the app`, `other origin <origin>` (the
+    /// origin by the host-label rule, such as `https://login.{n}.example.com`)
+    /// or `unknown` when the address could not be read.
+    #[serde(rename = "where")]
+    pub where_: String,
+    /// Whether a password field was showing. `None` when it was not looked
+    /// for: scripts run only on an app page outside the sign-in paths.
+    pub password_field: Option<bool>,
+}
+
+impl LastSeen {
+    /// The line for the user: where the window was and whether a password
+    /// field was showing.
+    pub fn words(&self) -> String {
+        let field = match self.password_field {
+            Some(true) => "a password field was showing",
+            Some(false) => "no password field was showing",
+            None => "it was not checked for a password field",
+        };
+        format!("the window was last on {} ({field})", self.where_)
+    }
+}
+
 /// What the exploration did. Written into `index.json` as `crawl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Crawl {
@@ -195,6 +222,9 @@ pub struct Crawl {
     pub skipped_full: u64,
     /// Why it stopped.
     pub stopped_because: CrawlEnd,
+    /// What the window showed when the sign-in wait last looked, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<LastSeen>,
 }
 
 /// The crawl's progress, shared with the flow so a stop from outside still
@@ -216,6 +246,7 @@ impl State {
                 skipped_unsafe: 0,
                 skipped_full: 0,
                 stopped_because: CrawlEnd::NoSignIn,
+                last_seen: None,
             },
             started: false,
             ended: false,
@@ -458,6 +489,7 @@ async fn wait_for_sign_in(
     frontier: &Frontier,
     wait: Duration,
     progress: &impl Fn(&str),
+    shared: &Mutex<State>,
 ) -> Option<String> {
     let mut steady: Option<(String, Instant)> = None;
     let began = Instant::now();
@@ -474,6 +506,10 @@ async fn wait_for_sign_in(
         }
         let Some(url) = current_url(page).await else {
             steady = None;
+            lock(shared).crawl.last_seen = Some(LastSeen {
+                where_: "unknown".to_owned(),
+                password_field: None,
+            });
             continue;
         };
         let on_app = frontier.is_app(&url);
@@ -490,6 +526,12 @@ async fn wait_for_sign_in(
         } else {
             0
         };
+        lock(shared).crawl.last_seen = Some(last_seen(
+            &url,
+            on_app,
+            in_sign_in,
+            (on_app && !in_sign_in).then_some(passwords > 0),
+        ));
         if !signed_in(on_app, in_sign_in, passwords) {
             steady = None;
             continue;
@@ -502,6 +544,23 @@ async fn wait_for_sign_in(
             }
             _ => steady = Some((url, Instant::now())),
         }
+    }
+}
+
+/// Where a URL is, in words that hold no value (see [`LastSeen`]).
+fn last_seen(url: &str, on_app: bool, in_sign_in: bool, password_field: Option<bool>) -> LastSeen {
+    let where_ = if on_app && in_sign_in {
+        "sign-in path on the app".to_owned()
+    } else if on_app {
+        "app page".to_owned()
+    } else if let Some(parsed) = pattern::parse(url) {
+        format!("other origin {}", super::other_origin(&parsed.origin))
+    } else {
+        "unknown".to_owned()
+    };
+    LastSeen {
+        where_,
+        password_field,
     }
 }
 
@@ -527,7 +586,7 @@ pub async fn run(
     settled: &impl AsyncFn(&Page),
 ) -> CrawlEnd {
     let mut frontier = Frontier::new(&config.origins, config.sign_in_paths.clone());
-    let Some(start) = wait_for_sign_in(page, &frontier, config.wait, progress).await else {
+    let Some(start) = wait_for_sign_in(page, &frontier, config.wait, progress, shared).await else {
         progress("No signed-in page was seen in time, so nothing was explored.");
         let mut state = lock(shared);
         state.crawl.stopped_because = CrawlEnd::NoSignIn;
@@ -973,5 +1032,31 @@ mod tests {
         for key in ["pages_visited", "kinds", "skipped_unsafe", "skipped_full"] {
             assert!(json.get(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn what_the_window_last_showed_is_told_without_an_address() {
+        let on_app = last_seen("https://app.example.com/x/12345", true, false, Some(true));
+        assert_eq!(on_app.where_, "app page");
+        assert_eq!(on_app.password_field, Some(true));
+        let sign_in = last_seen("https://app.example.com/login", true, true, None);
+        assert_eq!(sign_in.where_, "sign-in path on the app");
+        let other = last_seen(
+            "https://login.o123.example.com/authorize?code=zq-secret-1",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(other.where_, "other origin https://login.{n}.example.com");
+        assert_eq!(
+            last_seen("about:blank", false, false, None).where_,
+            "unknown"
+        );
+        let words = other.words();
+        assert!(words.contains("login.{n}.example.com") && !words.contains("zq-secret"));
+        let json = serde_json::to_value(&on_app).unwrap();
+        assert_eq!(json["where"], "app page");
+        assert_eq!(json["password_field"], true);
+        assert!(on_app.words().contains("a password field was showing"));
     }
 }

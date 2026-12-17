@@ -279,6 +279,22 @@ where
         index.crawl = Some(state.final_crawl(stopped));
     }
     index.write(&options.out_dir)?;
+    if let Some(crawl) = &index.crawl
+        && crawl.stopped_because == crawl::CrawlEnd::NoSignIn
+    {
+        let seen = crawl.last_seen.as_ref().map_or_else(
+            || "the window was never seen on a readable page".to_owned(),
+            crawl::LastSeen::words,
+        );
+        progress(&format!(
+            "NOTHING WAS EXPLORED: no signed-in page was seen. The index was written signed out ({}/index.json and index.md).",
+            options.out_dir.display()
+        ));
+        return Err(index_error(
+            format!("Nobody was signed in, so nothing was explored: {seen}"),
+            "Run again when the user is at the screen; if they did sign in, this is a w2t gap to report.",
+        ));
+    }
     Ok(Summary::of(&index, counts, stopped))
 }
 

@@ -40,7 +40,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use shape::Shape;
-pub use sources::{HeaderHash, Source, SourceKind, Sources, StorageEntry};
+pub use sources::{HeaderHash, QueryHash, QuerySource, Source, SourceKind, Sources, StorageEntry};
 
 use crate::error::{Error, Result};
 
@@ -68,6 +68,9 @@ const MAX_OTHER_ORIGINS: usize = 50;
 /// Most JSON endpoints kept for one origin that is not the app's; more are
 /// counted in `dropped_other_endpoints`.
 const MAX_OTHER_ENDPOINTS: usize = 100;
+/// Most endpoints of other origins kept only for their query values (they
+/// stay only if one of those values was explained).
+const MAX_QUERY_ONLY_ENDPOINTS: usize = 50;
 /// Keys that make an object look like a person or account.
 const NAME_KEYS: [&str; 9] = [
     "name",
@@ -84,7 +87,7 @@ const NAME_KEYS: [&str; 9] = [
 /// What the index promises, written into both outputs.
 pub const LIMITS: [&str; 12] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
-    "Header, cookie and storage values are read in memory only, to find where a header's value comes from; no value is stored.",
+    "Header, cookie, storage and query values are read in memory only, to find where a header or query value comes from; no value is stored.",
     "Only what was visited: an endpoint that was not requested is not listed.",
     "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
     "Exploration follows links and data-* page addresses only; anything reachable only through a script or a form is missed, and the agent reports it.",
@@ -130,6 +133,10 @@ pub struct Endpoint {
     /// The merged layout of its JSON responses, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
+    /// Where the values of its query keys came from, by key: a source for the
+    /// whole value, or for one space-separated part of it. Never a value.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_sources: BTreeMap<String, Vec<QuerySource>>,
     /// The request headers the page's scripts sent, by name, at most 20;
     /// browser-standard ones are left out. Each says where its value came
     /// from, if that was found (never the value).
@@ -299,6 +306,9 @@ struct EndpointAcc {
     headers: BTreeSet<String>,
     headers_more: u64,
     first_page: Option<String>,
+    /// Kept only for its query values: a request of another origin that is not
+    /// a JSON `fetch`/`XHR`. Dropped at the end unless one was explained.
+    query_only: bool,
 }
 
 #[derive(Default)]
@@ -470,15 +480,44 @@ impl IndexBuilder {
         content_type: Option<&str>,
         json: Option<&Value>,
     ) {
+        self.request_with_query(
+            method,
+            url,
+            resource_type,
+            status,
+            content_type,
+            json,
+            false,
+        );
+    }
+
+    /// [`IndexBuilder::request`], where `has_query` says the request carried
+    /// query values that were hashed (see [`IndexBuilder::explain_query`]). A
+    /// `fetch`/`XHR` or page load of another origin with such values is kept
+    /// as an endpoint too, until the end, when it stays only if one of its
+    /// values was explained (at most 50 such endpoints).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_with_query(
+        &mut self,
+        method: &str,
+        url: &str,
+        resource_type: &str,
+        status: u16,
+        content_type: Option<&str>,
+        json: Option<&Value>,
+        has_query: bool,
+    ) {
         self.touch();
         let Some(parsed) = pattern::parse(url) else {
             self.skipped += 1;
             return;
         };
         let app = self.app_origins.contains(&parsed.origin);
+        let json_call = json.is_some() && matches!(resource_type, "Fetch" | "XHR");
+        let query_only = !app && !json_call;
         if !app {
             self.count_other(&parsed.origin);
-            if json.is_none() || !matches!(resource_type, "Fetch" | "XHR") {
+            if query_only && !(has_query && matches!(resource_type, "Fetch" | "XHR" | "Document")) {
                 return;
             }
         }
@@ -496,8 +535,18 @@ impl IndexBuilder {
                 self.dropped += 1;
                 return;
             }
-            if !app
-                && self.endpoints.keys().filter(|k| k.1 == origin).count() >= MAX_OTHER_ENDPOINTS
+            if query_only {
+                let kept = self.endpoints.values().filter(|a| a.query_only).count();
+                if kept >= MAX_QUERY_ONLY_ENDPOINTS {
+                    return;
+                }
+            } else if !app
+                && self
+                    .endpoints
+                    .iter()
+                    .filter(|(k, a)| k.1 == origin && !a.query_only)
+                    .count()
+                    >= MAX_OTHER_ENDPOINTS
             {
                 self.dropped_other_endpoints += 1;
                 return;
@@ -525,8 +574,10 @@ impl IndexBuilder {
                 headers: BTreeSet::new(),
                 headers_more: 0,
                 first_page,
+                query_only,
             }
         });
+        acc.query_only &= query_only;
         acc.count += 1;
         acc.statuses.insert(status);
         acc.resource_types.insert(clean_token(resource_type));
@@ -629,6 +680,19 @@ impl IndexBuilder {
         }
     }
 
+    /// The hashed query values of a request already given to
+    /// [`IndexBuilder::request_with_query`], for finding where each value
+    /// comes from. A request to an unknown endpoint is ignored.
+    pub fn explain_query(&mut self, method: &str, url: &str, values: &[QueryHash]) {
+        let Some(key) = self.endpoint_key(method, url) else {
+            return;
+        };
+        if self.endpoints.contains_key(&key) {
+            let pattern = format!("{}{}", key.1, key.2);
+            self.sources.add_query(&key.0, &pattern, values);
+        }
+    }
+
     /// Cookies of the app, read in memory only: hashed, never kept.
     pub fn cookies<'a>(&mut self, cookies: impl IntoIterator<Item = (&'a str, &'a str)>) {
         for (name, value) in cookies {
@@ -690,6 +754,17 @@ impl IndexBuilder {
                     (name.clone(), HeaderInfo { source })
                 })
                 .collect();
+            let query_sources: BTreeMap<String, Vec<QuerySource>> = acc
+                .query_order
+                .iter()
+                .filter_map(|k| {
+                    let found = self.sources.explain_query(&method, &pattern, k);
+                    (!found.is_empty()).then(|| (k.clone(), found))
+                })
+                .collect();
+            if acc.query_only && query_sources.is_empty() {
+                continue;
+            }
             let query = acc
                 .query_order
                 .iter()
@@ -714,6 +789,7 @@ impl IndexBuilder {
                 resource_types: acc.resource_types.into_iter().collect(),
                 content_types: acc.content_types.into_iter().collect(),
                 shape: acc.shape,
+                query_sources,
                 request_headers,
                 request_headers_more: acc.headers_more,
                 first_page: acc.first_page,
@@ -1080,6 +1156,16 @@ impl Index {
                     cell(&vals.join(", "))
                 ));
             }
+            for (key, found) in &e.query_sources {
+                for q in found {
+                    let part = q.part.map_or_else(String::new, |n| format!(" (part {n})"));
+                    md.push_str(&format!(
+                        "- query `{}`{part} \u{2190} {}\n",
+                        cell(key),
+                        source_text(&q.source)
+                    ));
+                }
+            }
             if !e.query.is_empty() {
                 md.push('\n');
             }
@@ -1291,6 +1377,9 @@ fn source_text(s: &Source) -> String {
         .filter(|f| !f.is_empty());
     if let Some(field) = field {
         text.push_str(&format!(" field `{}`", cell(field)));
+    }
+    if let Some(how) = &s.derived {
+        text.push_str(&format!(" ({})", cell(how)));
     }
     text
 }

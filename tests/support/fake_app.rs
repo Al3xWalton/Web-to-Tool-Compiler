@@ -13,8 +13,9 @@
 //! | `GET /overview/` | a signed-in, server-rendered page with `table#overview-table` (a `thead` of `Item` and two week dates, `th` row labels `Alpha`, `Beta Gamma` and `Overall`, one cell `zq-secret-cell-123`) and a `ul#recent` of two links to `/notes/<id>`, reached only through a `data-page-url` button on the notes page (or a redirect to `/login`) |
 //! | `GET /settings` | a signed-in page with a change-password form (a password field); or a redirect to `/login` |
 //! | `POST /settings` | trap: the form is never submitted; only records that it was hit |
-//! | `GET /app/` | a signed-in page whose script fetches `/settings.json`, writes two entries to `sessionStorage` (as a sign-in library would) and calls the API below on `localhost:<port>`, a second origin, with `Authorization: Bearer <storage secret>` and `X-Gateway-Key: <settings key>`; linked from `/notes` |
-//! | `GET /settings.json` | public settings: `{"api": {"gatewayKey": ...}, "clientId": ...}` |
+//! | `GET /app/` | a signed-in page whose script fetches `/settings.json`, writes two entries to `sessionStorage` (as a sign-in library would) and also writes `localStorage` (an account entry with an e-mail-like `username`), requests `/authorize` and calls the API below (with `?account=` the part of `username` before `@`) on `localhost:<port>`, a second origin, with `Authorization: Bearer <storage secret>` and `X-Gateway-Key: <settings key>`; linked from `/notes` |
+//! | `GET /settings.json` | public settings: `{"api": {"gatewayKey": ...}, "clientId": ..., "sso": {"clientId": ..., "apiScope": ...}}` |
+//! | `GET /authorize` | the sign-in request of an identity provider, on the second origin: `text/plain`, asked for with `?client_id=&scope=&redirect_uri=` |
 //! | `OPTIONS /api/v2/items` | the CORS preflight: `Access-Control-Allow-Origin` and `-Headers` |
 //! | `GET /api/v2/items` | a JSON list sent as `text/plain`, with the CORS headers, if both headers are right (else 401); no cookie is needed |
 //! | `GET /notes/<id>` | a page whose script fetches `/api/notes/<id>` (or a redirect to `/login`) |
@@ -102,6 +103,19 @@ pub const TOKEN_SECRET: &str = "zq-token-secret-456";
 pub const REFRESH_SECRET: &str = "zq-refresh-789";
 /// The gateway key in the public settings.
 pub const GATEWAY_KEY: &str = "zq-gateway-key-123";
+/// The key of the account entry in local storage (no client id in it).
+pub const ACCOUNT_KEY: &str = "00000000-1111-2222-3333-444444444444.abcd-login.example.com-account";
+/// The `username` field of the account entry: an e-mail-like value whose part
+/// before the `@` the API takes as `?account=`.
+pub const ACCOUNT_USERNAME: &str = "zq.person@example.com";
+/// The account name sent as `?account=`.
+pub const ACCOUNT_NAME: &str = "zq.person";
+/// The client id in the public settings (`sso.clientId`) and the sign-in
+/// request.
+pub const SSO_CLIENT_ID: &str = "demo-client-77";
+/// The API scope in the public settings (`sso.apiScope`); the sign-in request
+/// asks for `openid` and then this.
+pub const SSO_API_SCOPE: &str = "api.read.zq";
 
 /// The `/app/` page. Its script does what a token app does: reads the public
 /// settings, keeps tokens in session storage, then calls the API on another
@@ -111,9 +125,14 @@ fn app_page() -> String {
         "<h1>App</h1><main id=\"app\">Loading...</main><script>\
          sessionStorage.setItem('{TOKEN_KEY}', JSON.stringify({{secret: '{TOKEN_SECRET}', expiresOn: '1999999999'}}));\
          sessionStorage.setItem('{REFRESH_KEY}', JSON.stringify({{secret: '{REFRESH_SECRET}'}}));\
+         localStorage.setItem('{ACCOUNT_KEY}', JSON.stringify({{username: '{ACCOUNT_USERNAME}'}}));\
          fetch('/settings.json').then(r => r.json()).then(s => {{ \
          const token = JSON.parse(sessionStorage.getItem('{TOKEN_KEY}')).secret; \
-         return fetch('http://localhost:' + location.port + '/api/v2/items', \
+         const account = JSON.parse(localStorage.getItem('{ACCOUNT_KEY}')).username.split('@')[0]; \
+         fetch('http://localhost:' + location.port + '/authorize?client_id=' + s.sso.clientId \
+         + '&scope=' + encodeURIComponent('openid ' + s.sso.apiScope) \
+         + '&redirect_uri=' + encodeURIComponent(location.origin + '/app/'), {{mode: 'no-cors'}}); \
+         return fetch('http://localhost:' + location.port + '/api/v2/items?account=' + account, \
          {{headers: {{'Authorization': 'Bearer ' + token, 'X-Gateway-Key': s.api.gatewayKey}}}}); }}) \
          .then(r => r.text()).then(t => {{ document.getElementById('app').textContent = t.length + ' bytes'; }});\
          </script>"
@@ -295,7 +314,8 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let head = String::from_utf8_lossy(&data);
     let mut first = head.lines().next()?.split(' ');
     let method = first.next()?.to_owned();
-    let path = first.next()?.to_owned();
+    // The query is not part of the route.
+    let path = first.next()?.split('?').next()?.to_owned();
     let header = |wanted: &str| {
         head.lines().skip(1).find_map(|l| {
             let (name, value) = l.split_once(':')?;
@@ -385,8 +405,20 @@ fn route(req: &Request, state: &State) -> Response {
         ("GET", "/app/") => redirect("/login", vec![]),
         ("GET", "/settings.json") => json_response(
             "200 OK",
-            &json!({"api": {"gatewayKey": GATEWAY_KEY}, "clientId": "demo-client"}),
+            &json!({
+                "api": {"gatewayKey": GATEWAY_KEY},
+                "clientId": "demo-client",
+                "sso": {"clientId": SSO_CLIENT_ID, "apiScope": SSO_API_SCOPE}
+            }),
         ),
+        // The sign-in request of the identity provider's page, here on the
+        // second origin: a GET with the client id, scope and return address.
+        ("GET", "/authorize") => Response {
+            status: "200 OK",
+            content_type: "text/plain",
+            extra: cors(),
+            body: "sign in here".to_owned(),
+        },
         ("OPTIONS", "/api/v2/items") => Response {
             status: "204 No Content",
             content_type: "text/plain",
@@ -529,6 +561,13 @@ mod tests {
         let page = get("/app/", None, None).body;
         assert!(page.contains("sessionStorage.setItem") && page.contains(TOKEN_SECRET));
         assert!(page.contains("localhost:"));
+        assert!(page.contains("/authorize?client_id=") && page.contains(ACCOUNT_USERNAME));
+        assert!(
+            get("/settings.json", None, None)
+                .body
+                .contains(SSO_API_SCOPE)
+        );
+        assert_eq!(get("/authorize", None, None).status, "200 OK");
         assert!(get("/settings.json", None, None).body.contains(GATEWAY_KEY));
         let bearer = format!("Bearer {TOKEN_SECRET}");
         let items = get("/api/v2/items", Some(&bearer), Some(GATEWAY_KEY));

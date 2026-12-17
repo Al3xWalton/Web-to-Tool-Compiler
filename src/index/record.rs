@@ -7,8 +7,9 @@
 //! `XHR` calls. For each request it reads the method, URL, resource type,
 //! status and MIME type, and the names of its request headers, minus
 //! browser-standard ones (see [`header_names`]). For a `fetch`/`XHR` it also
-//! hashes the values of those headers at once ([`header_values`]); the value
-//! is not kept. For a JSON body (or a body of another type that starts with
+//! hashes the values of those headers at once ([`header_values`]), and the
+//! query values of a `fetch`/`XHR` or page load ([`sources::query_hashes`]);
+//! no value is kept. For a JSON body (or a body of another type that starts with
 //! `{` or `[` and parses), on any origin for `fetch`/`XHR` and on an app
 //! origin for the rest, it asks Chrome for the body once the request has
 //! finished, parses it, hands it to the builder (which reduces it to a layout
@@ -46,7 +47,7 @@ use chromiumoxide::cdp::browser_protocol::page::EventLoadEventFired;
 use futures::future::{Either, select};
 use futures::{Stream, StreamExt};
 
-use super::sources::{self, HeaderHash};
+use super::sources::{self, HeaderHash, QueryHash};
 use super::{Index, IndexBuilder, pattern};
 use crate::error::{Error, Result};
 
@@ -199,6 +200,9 @@ struct Pending {
     header_names: Vec<String>,
     /// The hashed values of a `fetch`/`XHR`'s headers; see [`header_values`].
     header_hashes: Vec<HeaderHash>,
+    /// The hashed query values of a `fetch`/`XHR` or page load; see
+    /// [`sources::query_hashes`].
+    query_hashes: Vec<QueryHash>,
     /// The encoded length from a `loadingFinished` that arrived before the
     /// response did.
     finished_early: Option<f64>,
@@ -515,6 +519,7 @@ fn on_will(
                     mime: Some(redirect.mime_type.clone()),
                     header_names: Vec::new(),
                     header_hashes: Vec::new(),
+                    query_hashes: Vec::new(),
                     finished_early: None,
                     received: 0,
                     seq: 0,
@@ -545,6 +550,14 @@ fn on_will(
             header_names: header_names(ev.request.headers.inner()),
             header_hashes: if matches!(ev.r#type, Some(ResourceType::Fetch | ResourceType::Xhr)) {
                 header_values(&shared.hasher, ev.request.headers.inner())
+            } else {
+                Vec::new()
+            },
+            query_hashes: if matches!(
+                ev.r#type,
+                Some(ResourceType::Fetch | ResourceType::Xhr | ResourceType::Document)
+            ) {
+                sources::query_hashes(&shared.hasher, &ev.request.url)
             } else {
                 Vec::new()
             },
@@ -672,17 +685,19 @@ fn emit(shared: &Shared, p: Pending, json: Option<&serde_json::Value>) {
     let Some(status) = p.status else {
         return;
     };
-    shared.builder().request(
+    let mut builder = shared.builder();
+    builder.request_with_query(
         &p.method,
         &p.url,
         &p.resource_type,
         status,
         p.mime.as_deref().filter(|m| !m.is_empty()),
         json,
+        !p.query_hashes.is_empty(),
     );
-    let mut builder = shared.builder();
     builder.request_headers(&p.method, &p.url, &p.header_names);
     builder.explain_headers(&p.method, &p.url, &p.header_hashes);
+    builder.explain_query(&p.method, &p.url, &p.query_hashes);
 }
 
 /// The names of a request's headers worth recording, from the `Headers`
