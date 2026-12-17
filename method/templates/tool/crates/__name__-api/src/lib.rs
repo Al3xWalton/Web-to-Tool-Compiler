@@ -7,6 +7,7 @@
 //! error ever holds either.
 
 mod client;
+pub mod json;
 mod login;
 mod token;
 
@@ -33,8 +34,17 @@ pub use token::{
 pub const TOOL: &str = "__name__";
 /// The app's display name.
 pub const APP: &str = "__App__";
-/// Where the app is, unless the `<NAME>_URL` variable (see [`base_url`]) says otherwise.
+/// Where the app is (it may have a path, such as `https://app.example.com/Section`),
+/// unless the `<NAME>_URL` variable (see [`base_url`]) says otherwise. Its
+/// origin ([`app_origin`]) owns the browser storage and the settings JSON.
 pub const DEFAULT_URL: &str = "__url__";
+/// The origin the API is on, if it is not the app's. `None` means the app's
+/// origin. Reads, the bearer token and the setting headers go only here.
+/// With `<NAME>_URL` set (a test's fake app) the constant is ignored, so a
+/// test never reaches the real API; `<NAME>_API_URL` overrides it too.
+// TOKEN APP: if the API is on another origin than the app, give it, e.g.
+// `Some("https://api.example.com")` (a path such as `/v2` is allowed).
+pub const API_URL: Option<&str> = None;
 /// The identity provider's host, the only one a refresh token is ever sent
 /// to. It is fixed here, never read from the app's settings or an override.
 // TOKEN APP: the host of the token endpoint the index saw (its "Other
@@ -140,16 +150,17 @@ impl Session {
 /// path come from the app's public settings at run time, never typed in; the
 /// host is [`TOKEN_HOST`] and nothing else. A cookie app never calls it.
 async fn refresh_spec(client: &Client) -> Result<RefreshSpec> {
+    let app = app_origin()?;
     // TOKEN APP: the settings URL, the dotted paths of the sign-in
     // library's authority and client id (the index's value sources), the
     // scope the token was issued for, and the app's own origin.
-    let settings = format!("{}/settings.json", base_url());
+    let settings = format!("{app}/settings.json");
     let authority = read_setting(client, &settings, "auth.authority").await?;
     Ok(RefreshSpec {
         token_endpoint: token_endpoint(&authority)?,
         client_id: read_setting(client, &settings, "auth.clientId").await?,
         scope: "TOKEN-APP-scope offline_access".into(),
-        origin: Some(base_url()),
+        origin: Some(app),
     })
 }
 
@@ -317,7 +328,7 @@ pub fn session_from_capture(captured: &Captured, user: Option<String>) -> Result
     // TOKEN APP: replace the line below with the tokens, and say where
     // the fields are from the index's Browser storage section:
     //
-    //     let origin = base_url();
+    //     let origin = app_origin()?;
     //     let layout = TokenLayout {
     //         access: StorageMatch::session(&origin, &["-accesstoken-"]),
     //         access_secret: "secret",
@@ -330,19 +341,83 @@ pub fn session_from_capture(captured: &Captured, user: Option<String>) -> Result
     //     let token = TokenSession::from_captured(captured, &layout, now_unix())?;
     //     Ok(Session::with_token(user, token))
     //
+    // A name from the account entry: `storage_field` with a
+    // `StorageMatch::<area>(&origin, &[..]).excluding(&["-accesstoken-", ..])`
+    // (method/build.md).
+    //
     // (import `w2t_kit::signin::StorageMatch`; use the same matches in login.rs)
     Ok(Session::new(user, captured.cookies.clone()))
 }
 
-/// The app's base URL: the `<NAME>_URL` variable (the tool's name in capitals,
-/// `-` as `_`), else [`DEFAULT_URL`].
+/// The app's URL (it may have a path): the `<NAME>_URL` variable (the tool's
+/// name in capitals, `-` as `_`), else [`DEFAULT_URL`].
 #[must_use]
 pub fn base_url() -> String {
-    let var = format!("{}_URL", TOOL.to_uppercase().replace('-', "_"));
-    std::env::var(var)
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| DEFAULT_URL.to_owned())
+    env_url("URL").unwrap_or_else(|| DEFAULT_URL.to_owned())
+}
+
+fn env_url(suffix: &str) -> Option<String> {
+    let var = format!("{}_{suffix}", TOOL.to_uppercase().replace('-', "_"));
+    std::env::var(var).ok().filter(|u| !u.is_empty())
+}
+
+/// The origin of [`base_url`]: scheme, host and port, no path. Browser storage
+/// and the settings JSON belong to it.
+///
+/// # Errors
+/// [`Error::Input`] if the URL is not https (or http on 127.0.0.1).
+pub fn app_origin() -> Result<String> {
+    client::origin_of(&base_url())
+}
+
+/// Where reads go: see [`API_URL`].
+///
+/// # Errors
+/// [`Error::Input`] if the chosen URL is not https (or http on 127.0.0.1).
+pub fn api_base() -> Result<String> {
+    pick_api_base(env_url("API_URL"), env_url("URL"), API_URL, DEFAULT_URL)
+}
+
+/// [`api_base`]'s rule, apart from the environment so tests need none: the
+/// API override; else, if the app's URL was overridden, that origin (never the
+/// constant, so a fake app is never bypassed); else the constant; else the
+/// app's own origin.
+fn pick_api_base(
+    api_env: Option<String>,
+    app_env: Option<String>,
+    api_default: Option<&str>,
+    app_default: &str,
+) -> Result<String> {
+    if let Some(api) = api_env {
+        return Ok(api);
+    }
+    if let Some(app) = app_env {
+        return client::origin_of(&app);
+    }
+    match api_default {
+        Some(api) => Ok(api.to_owned()),
+        None => client::origin_of(app_default),
+    }
+}
+
+/// The client every read uses: reads go to [`api_base`], settings come only
+/// from [`app_origin`].
+///
+/// # Errors
+/// [`Error::Input`] if either address is not https (or http on 127.0.0.1).
+pub fn connect() -> Result<Client> {
+    let client = Client::new(&api_base()?)?.with_app(&base_url())?;
+    // TOKEN APP: the headers the API wants besides the token, each read from
+    // the public settings JSON (on the app's origin) at run time, e.g.
+    //
+    //     Ok(client.with_setting_header(SettingHeader {
+    //         header: "x-gateway-key",
+    //         url: format!("{}/settings.json", app_origin()?),
+    //         path: "api.gatewayKey",
+    //     }))
+    //
+    // A cookie app has none.
+    Ok(client)
 }
 
 #[cfg(test)]
@@ -508,6 +583,35 @@ mod tests {
         assert_eq!(
             saved.token.map(|t| t.refresh_token).as_deref(),
             Some("new-refresh-secret")
+        );
+    }
+
+    #[test]
+    fn the_api_base_defaults_to_the_app_origin_and_drops_its_path() {
+        let app = "https://app.example.com/Section";
+        assert_eq!(
+            pick_api_base(None, None, None, app).expect("ok"),
+            "https://app.example.com"
+        );
+        assert_eq!(
+            pick_api_base(None, None, Some("https://api.example.com/v2"), app).expect("ok"),
+            "https://api.example.com/v2"
+        );
+        assert!(pick_api_base(None, None, None, "http://app.example.com").is_err());
+    }
+
+    #[test]
+    fn a_test_override_of_the_app_never_reaches_the_api_constant() {
+        let fake = Some("http://127.0.0.1:5/Section".to_owned());
+        let real = Some("https://api.example.com");
+        assert_eq!(
+            pick_api_base(None, fake, real, "https://app.example.com").expect("ok"),
+            "http://127.0.0.1:5"
+        );
+        let api = Some("http://127.0.0.1:6".to_owned());
+        assert_eq!(
+            pick_api_base(api, None, real, "https://app.example.com").expect("ok"),
+            "http://127.0.0.1:6"
         );
     }
 

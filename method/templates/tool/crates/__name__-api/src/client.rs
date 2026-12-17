@@ -69,9 +69,13 @@ pub struct SettingHeader {
     pub path: &'static str,
 }
 
-/// The client for one app URL.
+/// The client for one app. Reads go to the API base (the app's own origin
+/// unless the API is elsewhere); the settings JSON is read only from the app's
+/// origin. The session and the setting headers go only to the API origin.
 pub struct Client {
     base: String,
+    /// The origin the settings JSON may be read from.
+    app_origin: String,
     http: reqwest::Client,
     /// Sent with a bearer token. Their values are read once, on first use.
     settings_headers: Vec<SettingHeader>,
@@ -79,16 +83,20 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client for the app at `base`, with no cookie jar of its own and no
+    /// A client whose reads go to `api_base` (it may have a path, such as
+    /// `https://api.example.com/v2`), with no cookie jar of its own and no
     /// redirects followed (a redirect to a sign-in page means the session lapsed).
-    /// It sends `User-Agent: __name__/<version>` and `Accept: application/json`.
+    /// The app's origin, where settings are read, starts as the API's own;
+    /// [`Client::with_app`] sets it when they differ. It sends
+    /// `User-Agent: __name__/<version>` and `Accept: application/json`.
     ///
     /// # Errors
-    /// [`Error::Input`] if `base` is not https (http on 127.0.0.1 is allowed,
-    /// for tests): the tool never sends a session over plain http.
+    /// [`Error::Input`] if `api_base` is not https (http on 127.0.0.1 is
+    /// allowed, for tests): the tool never sends a session over plain http.
     /// [`Error::Http`] if the HTTP client cannot be built.
-    pub fn new(base: &str) -> Result<Self> {
-        crate::token::require_secure(base)?;
+    pub fn new(api_base: &str) -> Result<Self> {
+        crate::token::require_secure(api_base)?;
+        let base = api_base;
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .default_headers(
@@ -100,20 +108,26 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Http(e.without_url().to_string()))?;
+        let app_origin = origin_of(base)?;
         let base = base.trim_end_matches('/').to_owned();
-        // TOKEN APP: the headers the API wants besides the token, each
-        // read from the public settings JSON at run time, e.g.
-        // `vec![SettingHeader { header: "x-gateway-key",
-        //     url: format!("{base}/settings.json"), path: "api.gatewayKey" }]`.
-        // A cookie app leaves this empty. If the API is on another origin,
-        // pass that origin as `base` (see method/build.md).
         let settings_headers = Vec::new();
         Ok(Self {
             base,
+            app_origin,
             http,
             settings_headers,
             extra: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// This client with the app at `app_url` (it may have a path; only its
+    /// origin is kept): the one place settings are read from.
+    ///
+    /// # Errors
+    /// [`Error::Input`] if `app_url` is not https (or http on 127.0.0.1).
+    pub fn with_app(mut self, app_url: &str) -> Result<Self> {
+        self.app_origin = origin_of(app_url)?;
+        Ok(self)
     }
 
     /// This client, sending `header` (a field of the settings JSON) with every
@@ -124,10 +138,15 @@ impl Client {
         self
     }
 
-    /// One GET of a public JSON `url` (settings, say), no session sent. The
-    /// URL must be https, or http on 127.0.0.1. Errors say the status only.
+    /// One GET of a public JSON `url` (settings, say), no session and no
+    /// setting header sent. The URL must be https (or http on 127.0.0.1) and
+    /// on the app's origin. Errors say the status only.
     pub(crate) async fn get_public(&self, url: &str) -> Result<serde_json::Value> {
-        crate::token::require_secure(url)?;
+        if origin_of(url)? != self.app_origin {
+            return Err(Error::Input(
+                "The tool reads settings only from the app's own address".into(),
+            ));
+        }
         let response = self
             .http
             .get(url)
@@ -262,7 +281,7 @@ impl Client {
 
     /// A paged list: GETs `path`, then follows each `Link: rel="next"` and joins
     /// the pages' items. A next link is followed only if its origin (scheme,
-    /// host and port) is exactly the base URL's, so the cookies never go
+    /// host and port) is exactly the API base's, so the cookies never go
     /// anywhere else; any other link ends the list.
     ///
     /// Use this for every read whose answer is a JSON array the app pages with
@@ -308,14 +327,14 @@ impl Client {
         auth: Auth<'_>,
         accept: Option<&'static str>,
     ) -> Result<reqwest::Response> {
-        // The session goes only to the app's own origin, whatever built `url`.
+        // The session goes only to the API's origin, whatever built `url`.
         let target = reqwest::Url::parse(url)
             .map_err(|_| Error::Input("That address is not a valid URL".into()))?;
         let base = reqwest::Url::parse(&self.base)
             .map_err(|_| Error::Input("The app's base URL is not a valid URL".into()))?;
         if target.origin() != base.origin() || !target.username().is_empty() {
             return Err(Error::Input(
-                "The tool only sends its session to the app's own address".into(),
+                "The tool only sends its session to the API's own address".into(),
             ));
         }
         let headers = self.auth_headers(auth).await?;
@@ -380,6 +399,18 @@ impl Client {
         }
         Ok(headers)
     }
+}
+
+/// The origin (scheme, host, port) of `url`, which must be https (or http on
+/// 127.0.0.1) and carry no user info.
+pub(crate) fn origin_of(url: &str) -> Result<String> {
+    crate::token::require_secure(url)?;
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| Error::Input("That address is not a valid URL".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::Input("An address must not hold a user name".into()));
+    }
+    Ok(parsed.origin().ascii_serialization())
 }
 
 /// `value` as a header value that debug output hides. A value that cannot be
@@ -877,6 +908,106 @@ mod tests {
         seen.iter()
             .filter(|r| r.starts_with("GET /settings.json"))
             .any(|r| r.to_ascii_lowercase().contains("authorization"))
+    }
+
+    /// A token app whose API and settings are on two different origins: the
+    /// API answers `/v2/api/me`, the app answers `/Section/settings.json`.
+    /// Returns the client and what each side saw.
+    async fn split_origins() -> (Client, Seen, Seen) {
+        let (api, api_seen) = app(|_, _, request| {
+            let request = request.to_ascii_lowercase();
+            if request.contains("authorization: bearer tok-secret")
+                && request.contains("x-gateway-key: gw-secret")
+            {
+                json("200 OK", "", r#"{"name":"Sam"}"#)
+            } else {
+                json("403 Forbidden", "", r#"{"error":"denied"}"#)
+            }
+        })
+        .await
+        .expect("the api starts");
+        let (app_url, app_seen) =
+            app(|_, _, _| json("200 OK", "", r#"{"api":{"gatewayKey":"gw-secret"}}"#))
+                .await
+                .expect("the app starts");
+        let key = SettingHeader {
+            header: "x-gateway-key",
+            url: format!("{app_url}/Section/settings.json"),
+            path: "api.gatewayKey",
+        };
+        let client = Client::new(&format!("{api}/v2"))
+            .expect("client")
+            .with_app(&format!("{app_url}/Section"))
+            .expect("app")
+            .with_setting_header(key);
+        (client, api_seen, app_seen)
+    }
+
+    #[tokio::test]
+    async fn a_base_url_with_a_path_is_kept_for_reads() {
+        let (client, api, _) = split_origins().await;
+        client
+            .get::<Whoami>("/api/me", Auth::Bearer("tok-secret"))
+            .await
+            .expect("ok");
+        let seen = api.lock().expect("lock");
+        assert!(seen[0].starts_with("GET /v2/api/me "), "{}", seen[0]);
+        // The app's path is dropped to its origin.
+        assert!(!client.app_origin.contains("Section"));
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_is_never_sent_to_the_app_origin() {
+        let (client, api, app_side) = split_origins().await;
+        client
+            .get::<Whoami>("/api/me", Auth::Bearer("tok-secret"))
+            .await
+            .expect("ok");
+        // Even a URL built on the app's origin is refused before sending.
+        let off = format!("{}/Section/x", client.app_origin);
+        let err = client
+            .fetch(&off, Auth::Bearer("tok-secret"), None)
+            .await
+            .expect_err("the app origin is not the API");
+        assert_eq!(err.class(), "input");
+        assert_eq!(count(&api), 1, "the API got the read");
+        for request in app_side.lock().expect("lock").iter() {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("authorization"), "{request}");
+            assert!(!request.contains("tok-secret"), "{request}");
+        }
+        assert_eq!(count(&app_side), 1, "the app saw only the settings read");
+    }
+
+    #[tokio::test]
+    async fn setting_headers_are_never_sent_to_the_app_origin() {
+        let (client, api, app_side) = split_origins().await;
+        client
+            .get::<Whoami>("/api/me", Auth::Bearer("tok-secret"))
+            .await
+            .expect("ok");
+        let app_seen = app_side.lock().expect("lock");
+        assert!(app_seen[0].starts_with("GET /Section/settings.json "));
+        for request in app_seen.iter() {
+            assert!(
+                !request.to_ascii_lowercase().contains("x-gateway-key"),
+                "{request}"
+            );
+        }
+        assert!(
+            api.lock().expect("lock")[0]
+                .to_ascii_lowercase()
+                .contains("x-gateway-key: gw-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_are_read_only_from_the_app_origin() {
+        let (client, api, _) = split_origins().await;
+        let url = format!("{}/settings.json", client.base);
+        let err = client.get_public(&url).await.expect_err("the API origin");
+        assert_eq!(err.class(), "input");
+        assert_eq!(count(&api), 0, "nothing was sent");
     }
 
     #[tokio::test]

@@ -649,8 +649,8 @@ mod tests {
         })
         .await
         .expect("app");
+        let c = Client::new(&url).expect("client");
         let url = format!("{url}/settings.json");
-        let c = client();
         assert_eq!(
             read_setting(&c, &url, "api.gatewayKey").await.expect("key"),
             "k-123"

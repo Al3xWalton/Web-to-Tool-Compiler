@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use app_api::{Client, GUIDE, Session, TOOL, Whoami, base_url, load_session};
+use app_api::{Client, GUIDE, Session, TOOL, Whoami, connect, load_session};
 use rmcp::handler::server::tool::schema_for_output;
 use rmcp::model::{CallToolResult, ServerConfig};
 use rmcp::{ServiceExt, tool, tool_handler, tool_router};
@@ -154,6 +154,11 @@ impl rmcp::ServerHandler for Server {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `--version` answers and exits: without it the server would wait on stdin.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{TOOL}-mcp {}", BUILD.version_line());
+        return ExitCode::SUCCESS;
+    }
     // The server never signs in: with no session it exits before the
     // handshake, stdout untouched, with the login instruction on stderr.
     // FILL: if the tool keeps a saved copy to answer from, pass `true`.
@@ -175,7 +180,7 @@ async fn serve(store: SessionStore) -> Result<(), Box<dyn std::error::Error>> {
     let user = store.load::<Session>().ok().and_then(|s| s.user);
     let server = Server {
         store,
-        client: Client::new(&base_url())?,
+        client: connect()?,
         user,
         session_calls: Arc::new(Mutex::new(())),
     };

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use app_api::{
-    Client, GUIDE, Session, TOOL, base_url, load_session, mcp_tools, session_from_capture, sign_in,
+    GUIDE, Session, TOOL, base_url, connect, load_session, mcp_tools, session_from_capture, sign_in,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -79,7 +79,7 @@ async fn run(cli: Cli) -> Result<()> {
     let store = SessionStore::new(TOOL);
     match cli.command {
         Command::Whoami => {
-            let client = Client::new(&base_url())?;
+            let client = connect()?;
             let session = load_session(&store, &client).await?;
             let who = client.whoami(session.auth()).await?;
             print_untrusted(&mut out, json, &who, &who.name);
@@ -91,7 +91,7 @@ async fn run(cli: Cli) -> Result<()> {
             // FILL: if the app has no read that says who is signed in, drop the
             // call: save `Session::new(None, ..)` and print "Signed in." instead.
             let mut session = session_from_capture(&captured, None)?;
-            let who = Client::new(&base)?.whoami(session.auth()).await?;
+            let who = connect()?.whoami(session.auth()).await?;
             session.user = Some(who.name.clone());
             store.save(&session)?;
             let human = cli::signed_in_line(&who.name);

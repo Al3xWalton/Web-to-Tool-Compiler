@@ -70,6 +70,30 @@ fn with_no_session_the_server_exits_before_the_handshake() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn version_answers_and_exits_without_waiting_on_stdin() -> TestResult {
+    // No session, and stdin held open until the child is gone: the server
+    // must not wait for either.
+    let mut child = Command::new(SERVER)
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let _open_stdin = child.stdin.take();
+    let status = child.wait()?;
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        std::io::Read::read_to_string(&mut out, &mut stdout)?;
+    }
+    assert!(status.success());
+    assert!(
+        stdout.starts_with(&format!("{TOOL}-mcp {}", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// A test store in `dir` holding an invented session.
 fn seed(dir: &Path) -> Result<SessionStore, Box<dyn std::error::Error>> {
     // FILL: if the app has no who-am-I read, seed `None` here and assert at the
