@@ -142,6 +142,9 @@ impl Client {
         match response.status().as_u16() {
             200 => {}
             401 => return Err(Error::SessionExpired),
+            // No redirects are followed, and a redirect on an API call almost
+            // always goes to sign-in: the session has lapsed.
+            301 | 302 | 303 | 307 | 308 => return Err(Error::SessionExpired),
             404 => {
                 return Err(Error::Input(
                     "There is no note with that id. List the notes to see the real ids".into(),
