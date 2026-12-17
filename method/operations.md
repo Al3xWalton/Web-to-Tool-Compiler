@@ -32,6 +32,7 @@ Keep one short table per tool in `evidence/operations.md` in the tool's folder, 
 - `Request` is the method, the path template and the fixed parameters.
 - `Index pattern, count` is the endpoint's pattern and count from `index.md`, such as `/api/notes/{id}`, 3. Inputs 1 and 2 teach it; a count below 3 means input 3 was never seen.
 - `Answer fields` come from the endpoint's layout in the index.
+- An HTML read's row names the page pattern (such as `/weeks/{id}/`) and its selectors (such as `table#weekly`, `ul.items`) in `Request`, and its column labels and cell kinds under `Answer fields`; the count rules are the same ([investigate.md](investigate.md)).
 - An endpoint with no layout in the index (not 2xx JSON, or 5 MB or more) has method, URL and status only. Write "shape from the real run" under `Answer fields`, for example `GET /api/me/courses, 200, shape from the real run`. The tool's first real call ([test.md](test.md)) fills it in, and it is not a checked operation until then.
 - An option read from the app's API docs, not seen in the index, is marked "from docs" in `Request`, and is not a checked operation until the real run.
 - A read you could not observe gets a row too, with "not observed" in every input column, so it stays off the list ([step 1](#1-list-the-candidate-reads)).

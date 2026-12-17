@@ -6,6 +6,7 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 
 - **Record fixtures from the investigation,** one per read, in `crates/<name>-api/tests/fixtures/`. Copy the shape of the real answer, then replace every real name, id, email, number and token with invented values. Never commit live account data. Keep the unscrubbed original in `evidence/`, outside git.
 - **Serve them from a local fake app.** The template's `client.rs` has an `app(status, body)` helper that answers one request on `127.0.0.1`. Pass it `include_str!("../tests/fixtures/<file>.json")`.
+- **An HTML read's fixture** is a small `.html` file written from the layout (the selectors, header and row labels, cell kinds) with made-up values, never a saved page. Add one with its table missing, and one with a cell that does not parse: both must give `decode`.
 - **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 gives `session_expired` and 403 gives `refused`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
 - **Test the untrusted text.** Add a fixture whose text reads like an instruction, as note 2 does in `../tests/support/fake_app.rs`, and check the result is marked `untrusted_text: true`.
 - **Test the sign-in spec** as `login.rs` does: the start URL, the checks and the capture. The real Chrome window is not tested here.
@@ -38,6 +39,7 @@ This uses the user's real account and Keychain. Ask first, and say what you will
 3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
 4. **Run every read once** with `--json`, using inputs from a list call. Send each read's output only where it is needed, and report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
 5. **Check each result:**
+   - an HTML read is confirmed by counts only: rows, columns, and how many cells parsed or failed. Never print the values;
    - the fields match the app. Ask the user to compare one item with what the app shows them;
    - third-party text results carry `untrusted_text: true`;
    - no cookie, token or session appears in any output;
