@@ -9,6 +9,8 @@
 #   __App__    the app's display name              __url__    the app's base URL
 #   __kit__    the w2t Codebase this script is in  __year__   this year
 #   __owner__  the author (default: git config user.name)
+# Then runs `git init -q -b main` there (no commit, no author), so the first
+# build already stamps a git checkout; without git it says so and carries on.
 # Plain sh, no sed -i, so it runs the same on macOS and Linux.
 set -eu
 
@@ -70,6 +72,12 @@ find "$TARGET" -type f | while IFS= read -r file; do
   cat "$file.new" > "$file"
   rm "$file.new"
 done
+
+if command -v git >/dev/null 2>&1; then
+  git init -q -b main "$TARGET" || echo "new-tool: git init failed; run it yourself before the first build" >&2
+else
+  echo "new-tool: git is not installed, so $TARGET is not a repository; run git init there before the first build" >&2
+fi
 
 cat <<NEXT
 Created $NAME in $TARGET

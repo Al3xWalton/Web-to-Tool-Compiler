@@ -46,7 +46,7 @@ impl Client {
     /// each one a method like this that calls [`Client::get`].
     ///
     /// # Errors
-    /// [`Error::SessionExpired`] on a 401 or 403, [`Error::Input`] on a 404,
+    /// [`Error::SessionExpired`] on a 401, 403 or redirect, [`Error::Input`] on a 404,
     /// [`Error::Http`] on anything else, [`Error::Decode`] on a surprising answer.
     pub async fn whoami(&self, cookies: &[Cookie]) -> Result<Whoami> {
         // FILL: the app's real "who am I" endpoint, and the field its answer
@@ -70,6 +70,9 @@ impl Client {
         match response.status().as_u16() {
             200 => {}
             401 | 403 => return Err(Error::SessionExpired),
+            // No redirects are followed, and a redirect on an API call almost
+            // always goes to sign-in: the session has lapsed.
+            301 | 302 | 303 | 307 | 308 => return Err(Error::SessionExpired),
             404 => {
                 return Err(Error::Input(
                     "The app has nothing at that address. Check the arguments".into(),
@@ -136,6 +139,8 @@ mod tests {
         for (status, class) in [
             ("401 Unauthorized", "session_expired"),
             ("403 Forbidden", "session_expired"),
+            ("302 Found", "session_expired"),
+            ("308 Permanent Redirect", "session_expired"),
             ("404 Not Found", "input"),
             ("500 Server Error", "http"),
         ] {

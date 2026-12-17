@@ -20,6 +20,22 @@ use w2t_kit::update::check_build;
 /// The build: its version, and where it came from (stamped by `build.rs`).
 static BUILD: BuildInfo = w2t_kit::build_info!();
 
+// FILL: a tool that takes arguments gets an args struct like this one. The
+// schema derive comes through rmcp, so no `schemars` dependency is needed, but
+// the derive names `schemars` itself, so import it from rmcp first:
+//
+//     use rmcp::schemars;
+//
+//     /// Which thing.
+//     #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+//     struct ThingArgs {
+//         /// The thing's id, from the listing.
+//         id: u32,
+//     }
+//
+// then take it as `Parameters(args): Parameters<ThingArgs>` (from
+// `rmcp::handler::server::wrapper::Parameters`).
+
 /// The server: where the session is kept, the app's client and the name to
 /// greet the agent with.
 struct Server {
