@@ -24,11 +24,11 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
    - `"<owner>"` is the author. It defaults to `git config user.name`.
    - No value may contain `"`, `\` or `|`.
 
-   It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Check `git config user.email`, and ask the user which address commits should use; it may be a no-reply address. Set it inside the tool's repository only (`git config user.email <address>`, no `--global`). Evidence goes in `<tool>/evidence/`, which the template's `.gitignore` covers.
+   It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). Make the first commit now: the whole scaffold, every file except `Cargo.lock` (there is none yet), as `chore(scaffold): Start <name> from the w2t template`. The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Check `git config user.email`, and ask the user which address commits should use; it may be a no-reply address. Set it inside the tool's repository only (`git config user.email <address>`, no `--global`). Evidence goes in `<tool>/evidence/`, which the template's `.gitignore` covers.
 2. **Index the app with w2t-index.** The user only signs in; the indexer explores by itself; [investigate.md](investigate.md).
 3. **Read the index.** Reads, who-am-I, selector, origins; [investigate.md](investigate.md).
 4. **Choose the operations.** [operations.md](operations.md).
-5. **Build the tool.** [build.md](build.md). Right after the first successful build, commit `Cargo.lock` as `build(lock): …`, so every later commit builds.
+5. **Build the tool.** [build.md](build.md). Right after the first successful build, commit `Cargo.lock` alone as `build(lock): …`. It comes after the scaffold commit, because a lock alone does not build.
 6. **Test it, then run it for real.** [test.md](test.md).
 7. **Hand it over.** [handover.md](handover.md).
 

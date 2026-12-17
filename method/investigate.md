@@ -15,13 +15,22 @@ You use w2t's own indexer, `w2t-index`. It opens a visible Chrome and the user s
 
 ## 1. Run the indexer
 
-From w2t's `Codebase/`. The indexer runs for minutes (it finishes by itself, or at `--minutes`, default 30, up to 240; it gives up if no sign-in is seen within `--sign-in-minutes`, default 10), so let it finish: run it in the foreground with a long timeout, or in the background and wait for its exit.
+First find where a signed-out visit goes. It is signed out, so it shows no user data:
 
 ```
-cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--origin <other API origin>]... [--sign-in-path <path>]... [--minutes <N>] [--max-pages <N>] [--no-crawl]
+curl -s -o /dev/null -w '%{redirect_url}\n' <app URL>
 ```
 
-- `--sign-in-path` is a path prefix of the sign-in page. The default is `/login`; give every prefix the app uses.
+The indexer already treats a path as a sign-in page when a segment is `login`, `logon`, `signin`, `sign-in`, `sso`, `saml`, `saml2`, `oidc`, `oauth`, `oauth2`, `auth`, `cas` or `accounts`, or ends with `_auth`, `-auth`, `_login` or `-login` (`is_sign_in_path` in `../src/index/pattern.rs`). If the redirect path is not covered, pass it as `--sign-in-path`.
+
+From w2t's `Codebase/`. The indexer runs for minutes (it finishes by itself, or at `--minutes`, default 30, up to 240). It gives up if no sign-in is seen within `--sign-in-minutes` (default 10), so start it only once the user says they are at the screen and ready to sign in.
+
+```
+cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--origin <other API origin>]... [--sign-in-path <path>]... [--sign-in-minutes <N>] [--minutes <N>] [--max-pages <N>] [--no-crawl]
+```
+
+- A shell tool may move a long run to the background after a few minutes, whatever the timeout. Wait for its exit. Never start a second run while one is going.
+- `--sign-in-path` is a path prefix of the sign-in page. Give every prefix the app uses.
 - `--origin` adds an origin that belongs to the app, such as a separate API host.
 - `--out` replaces `index.json` and `index.md` in that folder. For a second run use a new folder, for example `evidence/run-2`.
 - `--max-pages` caps the pages explored (default 150, at most 500). `--no-crawl` records only the sign-in, with no exploring; the user never browses for the indexer.
@@ -53,6 +62,7 @@ Take from it:
   - **cells** gives each column's kind: `number`, `date`, `text`, `empty`, `mixed` or `link <pattern>` (the link's address pattern, whose `{id}` is the next read's input);
   - **lists** give the item count and each entry's `link <pattern>` and text type: a list of linked items is the list read, and its links lead to the item pages;
   - there are no values, so field meaning comes from the labels, or from the real run ([test.md](test.md)).
+- **A user's own token in a path** (`/section/{token}/`, seen once, no A/B/C). Its value is not in the index, but a page layout's `addresses` says where it lives: which element and attribute on which page (``button[data-page-url]` → `/section/{token}/` (1)``). The tool fetches that page and reads the attribute at run time ([build.md](build.md), "HTML reads"). Never debug-print a page to find it. If no layout lists it, that is an indexer gap: stop and report it.
 - **Documented options.** Before declaring a field unreadable, you may look up the documented options (an include or expand value, a filter) of an endpoint **already in the index** in the app's public API docs. Never use docs to add an endpoint. Mark the row "from docs" and confirm it in the real run.
 - **Request headers.** Headers listed for a read show what the app's scripts send. A token-like one such as `x-csrf-token` or `authorization` means the tool may need the same: read where it comes from (a cookie, a page value) before building.
 - **The who-am-I read.** The first who-am-I candidate whose layout holds the account's name or id. None listed means the app has none: say so in the table ([build.md](build.md)).

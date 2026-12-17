@@ -14,7 +14,12 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 1. **The client and the session** (`crates/<name>-api/src/lib.rs`, `client.rs`).
    - `DEFAULT_URL` is already the URL you gave `new-tool.sh`; change it only if that was wrong. The base URL can be overridden with `<NAME>_URL`.
    - `Session` holds the user's display name (`Option`, `None` if the app has no who-am-I read, see below), the cookies and `expires_at`. The expiry belongs in the session so `auth status` can show it. `Session::new` sets `expires_at` to the earliest cookie expiry; cookies with no expiry (browser-session cookies) leave it `None`, and `auth status` says the end is not known. That is the default: only if the app's sessions have a fixed length, set it to login time plus that length.
-   - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none (an app that shows the name only in HTML pages has none: do not scrape a page just for the name), four places change: the CLI's `auth login` (drop the `whoami` call, save `Session::new(None, ..)`, print "Signed in." with no name instead of `signed_in_line`); `whoami` out of `READ_TOOLS` and the server; the `Whoami` re-export in the api `lib.rs`; and the last assertion in `startup.rs` (the instructions have no "Signed in as" line).
+   - **Who is signed in.** `auth login` calls the `whoami` read and stores the name, and `auth status` shows it. Point `whoami` at the app's who-am-I read from the investigation. If there is none (an app that shows the name only in HTML pages has none: do not scrape a page just for the name), six places change, and `auth status` then shows no user:
+     - the CLI's `auth login`: drop the `whoami` call, save `Session::new(None, ..)`, print "Signed in." with no name instead of `signed_in_line`;
+     - `whoami` out of `READ_TOOLS` and the server, and the `Whoami` re-export in the api `lib.rs`;
+     - the MCP `auth_status` description: "Report whether a <name> session is saved and when it expires. Call first in a long job.";
+     - the guide's `auth_status` line: "whether a sign-in is saved, and when it runs out. Call it first in a long job.";
+     - `startup.rs`: seed `None` in `seed`, and the last assertion (the instructions have no "Signed in as" line).
    - Cookies reach the app only through `w2t_kit::session::cookie_header`, as in `Client::get`. No error, log line or test output holds a cookie value.
    - `Client` sends `User-Agent: <name>/<version>` and `Accept: application/json` on every request; without a User-Agent some apps' edges answer 403. `Client::get` maps failures to `w2t_kit::error::Error`: 401 and any 3xx redirect (none is followed) are `SessionExpired`; **403 is `Refused` (class `refused`), not an expired session**, with a reason built from facts only (status, content type, `server`, a short error word or the page title); a 404 on an id is `Input`, anything else is `Http`, a changed shape is `Decode`. On 429 or 503 it waits (`Retry-After`, at most 30 s, else 2 s then 4 s) and tries up to 3 times, then says the app is busy. Change it only where the app does something else.
    - **HTML reads:** `Client::get_html(path, cookies)` is `get` for a page: it sends `Accept: text/html` and returns the body as a `String` (at most 5 MB), with the same User-Agent, status mapping and retry. See "HTML reads" below.
@@ -26,10 +31,11 @@ Do this after [operations.md](operations.md), in the folder [README.md](README.m
 3. **The reads, each with fixture tests.** One `Client` method per read, calling `get`. See `notes` and `note` in `../examples/demo_shared/api.rs`. Test them as [test.md](test.md) says.
    - A read whose row says "shape from the real run" ([operations.md](operations.md)) has no types yet. Build it returning the raw JSON (`serde_json::Value`), marked `// FILL: shape from the real run`, and give it its types at the real run ([test.md](test.md) step 4). Until then it is not finished, and the gate alone does not show that.
 4. **The CLI commands** (`crates/<name>-cli/src/main.rs`) and **the MCP tools** (`crates/<name>-mcp/src/main.rs`). One of each per read, with the names from [operations.md](operations.md). Update `guide.md`.
+   - Guide text: what a result means (how to read its numbers) goes next to the tool that returns it in `guide.md`, not under "When something fails".
    - A tool with arguments needs an args struct that starts with `use rmcp::schemars;` and derives `schemars::JsonSchema`. The commented example is in the template's MCP `main.rs`; `NoteArgs` in `../examples/demo-mcp.rs` is a working one.
    - The tool's own command tests go in `crates/<name>-cli/tests/cli.rs`, against a fake app ([test.md](test.md)).
 
-Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry, pass the session's expiry or, with no who-am-I read, change `auth login`'s `whoami` call.
+Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `update` and `usage` in the server, except to add a `READ_TOOLS` entry, pass the session's expiry or make the no-who-am-I changes above. The template is for a tool with no remote: `UPDATE.md`, `UPDATE_STEPS` and the guide's `update` line already say so ([handover.md](handover.md) has the form for a remote).
 
 **What the index cannot show:** response headers (paging links), body prefixes, value formats such as dates and id kinds, and header values. Confirm each in the real run ([test.md](test.md)). The template client already follows paging links and sends a User-Agent.
 
@@ -39,11 +45,12 @@ Do not touch `auth`, `update`, `usage` or `mcp` in the CLI, or `auth_status`, `u
 - **MCP results are a `CallToolResult`.** Each `#[tool(...)]` has `annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)` and `output_schema = schema_for_output::<T>()`, and returns `untrusted(&value)` for third-party text, `success(&value)` otherwise, and `failure(TOOL, &e)` on error, all from `w2t_kit::mcp`. Do not return `Json<T>` or `Err(ErrorData)`: they cannot mark text untrusted or carry `class`, `reason` and `next`. See `notes` in `../examples/demo-mcp.rs`. A test checks every tool's annotations equal `read_only_annotations()`.
 - **CLI output** goes through `print_untrusted` for third-party text and `print_result` otherwise, and every failure through `report_failure`. Results go to stdout; progress and warnings go to stderr with `cli::progress`. `--json` stays clean.
 - **HTML reads.** For a read whose row names a page and selectors:
-  - fetch with `get_html`; add `scraper` to the api crate only when a read is HTML (check its current version with `cargo search scraper` or the registry; w2t's own `Cargo.toml` uses it) and parse with `scraper::Html` and `Selector`;
+  - fetch with `get_html`; add `scraper` to the api crate only when a read is HTML, at the version w2t's own `Cargo.toml` uses (`0.29`, `default-features = false`), and parse with `scraper::Html` and `Selector`;
   - select with the layout's selectors, and take field names from the headers and row labels;
   - parse `{number}` and `{date}` cells into typed fields. A cell that does not parse is `Error::Decode`, naming the column, never a silent zero or an empty field;
   - a page whose table or list is missing (the selector matches nothing, or the column count is wrong) is a decode error ("the page changed"), never empty data;
   - the page text is third-party text: mark results that carry it untrusted;
+  - **a user's own token in a path** (`/section/{token}/`, seen once, no A/B/C): the token comes from a page layout's `addresses` ([investigate.md](investigate.md)). Fetch that page with `get_html` and read the attribute with `scraper` at run time. Keep only values that start with the pattern's fixed prefix, and check the token's characters (letters, digits, `-`, `_`) before it goes in a path. Never debug-print a page to find it; if no layout lists it, stop and report an indexer gap;
   - fixtures are small HTML files written from the layout with made-up values ([test.md](test.md)).
 - **stdout belongs to MCP.** In `<name>-mcp`, never `println!`. Log to stderr.
 - **The session lock.** Each tool that uses the session holds `self.session_calls.lock().await` for its whole run, so two calls never spend one refresh token.
@@ -60,7 +67,7 @@ Run it after every change and before every commit, in the tool's folder:
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-`make test` checks the same without rewriting files. Fix every warning. The first successful build writes `Cargo.lock`: commit it at once, alone, as `build(lock): Add Cargo.lock`, because `make install` builds with `--locked` and every later commit should build.
+`make test` checks the same without rewriting files. Fix every warning. The first successful build writes `Cargo.lock`. After the scaffold commit ([README.md](README.md) step 1), commit it at once, alone, as `build(lock): Add Cargo.lock`, because `make install` builds with `--locked`. The lock alone does not build, which is why the scaffold comes first.
 
 ## 5. Commits
 

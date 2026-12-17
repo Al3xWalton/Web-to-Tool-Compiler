@@ -15,10 +15,20 @@ Do this after [test.md](test.md). The template already holds README.md, SETUP.md
 The founder's tools stay local until they say otherwise, so there may be no GitHub URL. Ask the user. With a URL, write the GitHub form already in the template (`https://github.com/<user>/<name>`). With none, keep nothing invented and use the folder:
 - **README.md:** the two "with an agent" blocks say "by following `SETUP.md` in `<absolute path of the tool's folder>`" and "`UPDATE.md` in" the same folder. The first install step is `cd <that path>`, not `git clone`.
 - **SETUP.md:** step 3 says "The code is in `<that path>`; use it", and the last line points at `UPDATE.md` there. The later `~/<name>` paths become that path.
-- **UPDATE.md:** with no remote, `git fetch origin main` and `update --apply` cannot work. Delete the "Quick path" and steps 1 to 3 (the template marks them), say "the folder you were given, on branch `main`; the user copies the new folder over it", keep step 4 (`make install`, run from that folder with a `cd`), and drop the GitHub SETUP link. Update `UPDATE_STEPS` in the api crate's `lib.rs` to match. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."
-- Add the remote later and these lines change to the GitHub form.
+- **UPDATE.md** is already the no-remote form: copy the folder, `make install`, reconnect. Add to README.md's `## Limits`: "There is no remote yet, so `update` cannot see a newer build: copy the new folder over the old one and run `make install`."
+- With a URL, see [When the user adds a remote](#when-the-user-adds-a-remote).
 
 Either way, the FILL grep prints nothing.
+
+## When the user adds a remote
+
+The template's `UPDATE.md`, `UPDATE_STEPS` and the guide's `update` line are for a tool with no remote. With a remote on `main`, `update` fetches `origin/main` and `update --apply` pulls and runs `make install`. Change:
+
+- **UPDATE.md:** a "Quick path" first (`~/.cargo/bin/<name> update --apply`: `Up to date.` stops, `Updated.` skips to the reload, a failure goes on to the steps). Then the steps: find the clone (ask the user, or `find ~ -maxdepth 5 -name Cargo.toml -path '*/<name>/*'`) and check `git remote get-url origin` ends in the remote and the branch is `main`; `git fetch origin main && git log --oneline HEAD..origin/main` (show the list); `git pull --ff-only origin main` (stop on local changes, never discard them); `make install`, the version and `auth status` check; the MCP reload. With no install yet, point at SETUP.md.
+- **`UPDATE_STEPS`** in the api `lib.rs`: "1. Run `<name> update --apply` in a terminal.\n2. Reconnect the MCP server in your agent."
+- **The guide's `update` line:** whether a newer build exists (`status.up_to_date`, `status.behind_by`, `status.changes`, `status.steps`, or a `reason`); it only checks, with a `git fetch` in the tool's source clone; when the user asks to update, tell them to run `<name> update --apply`, then reconnect.
+- **The MCP `update` description:** check the installed build against `origin/main` and return the steps.
+- **README.md and SETUP.md:** the GitHub form; drop the Limits line about no remote.
 
 ## README.md
 
@@ -47,7 +57,7 @@ Never list a limit you did not find, and never leave out one you did.
 ## SETUP.md and UPDATE.md
 
 - **SETUP.md** is the agent-facing install: step 0 shows the terms word for word and gets a yes, then platform, requirements, code, `make setup-signing && make install`, sign in (the user does this), connect the MCP server, verify with `auth_status` and `usage`. Fill in the owner in the terms, the sign-in page's description, a first question to suggest, and any failure specific to the app with its fix.
-- **UPDATE.md** fits unchanged except the repo URL. Change it only if something does not fit this tool. Keep `UPDATE_STEPS` in `crates/<name>-api/src/lib.rs` in step with it.
+- **UPDATE.md** fits as it is. Change it only if something does not fit this tool, and keep `UPDATE_STEPS` in `crates/<name>-api/src/lib.rs` in step with it.
 
 ## The commands the user runs
 

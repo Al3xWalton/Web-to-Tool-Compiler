@@ -14,7 +14,7 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 ## 2. Server tests
 
 - The template's `crates/<name>-mcp/tests/startup.rs` checks two things. With no session the server exits before the handshake: empty stdout, `<name> auth login` on stderr. With a seeded session it serves exactly `READ_TOOLS`, each with `read_only_annotations()` and an output schema, and the guide as instructions. Keep both passing.
-- Add a test that calls each tool through a real MCP client, against a fake app, as `../tests/e2e.rs` does for `demo`. Cover one good call, one bad input and one lapsed session per tool. The fake app is the tool's own, small and std only:
+- Add a test that calls each tool through a real MCP client, against a fake app, as `../tests/e2e.rs` does for `demo`. `startup.rs` has the helpers: `seed(dir)`, `connect(dir, &store, extra_env)` and `call(&client, "tool", json!({..}))`, and `usage_returns_the_guide_through_a_real_client` is the example. Cover one good call, one bad input and one lapsed session per tool. The fake app is the tool's own, small and std only:
   - a `TcpListener` on `127.0.0.1:0` (the OS picks the port), one thread per connection, every answer closing the connection;
   - the observed routes, with made-up bodies of the observed shapes;
   - a 401 (or the app's observed sign-in redirect) when the request lacks the test cookie, and a 404 for an unknown id;
@@ -35,9 +35,13 @@ A debug build keeps the session in 0600 files in an owner-only folder instead of
 This uses the user's real account and Keychain. Ask first, and say what you will run.
 
 1. **The user installs.** Ask them to run `make setup-signing` (once) and `make install`. They may click "Always Allow" when macOS asks, and macOS may ask again after each `make install`. A read that hangs with no output is usually that dialog waiting: ask the user to answer it (Always Allow), and do not retry in a loop. Check `<name> --version` shows a commit.
-2. **The user signs in.** Ask them to run `<name> auth login` themselves and sign in in the Chrome window. It waits 300 seconds, or `--timeout <seconds>`. You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 2) before a second try. Otherwise report the error text and its `next`, once.
+2. **The user signs in.** You may run `<name> auth login` yourself, after telling the user a Chrome window is about to open and they should sign in there. It waits up to 5 minutes (`--timeout <seconds>`). You never see what they type. If it times out, the signed-in selector may never match: revisit it ([investigate.md](investigate.md), step 2) before a second try. Otherwise report the error text and its `next`, once.
 3. **Check the session.** Run `<name> auth status` and `<name> auth status --json`. It must say when the session ends, or that the end is not known (browser-session cookies).
-4. **Run every read once** with `--json`, using inputs from a list call. Send each read's output only where it is needed, and report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+4. **Run every read once** with `--json`, using inputs from a list call, and see only counts:
+   ```
+   <name> --json <read> 2>/dev/null | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print({k: len(v) if isinstance(v, list) else type(v).__name__ for k, v in d.items()})'
+   ```
+   For a failure print only `class` and `reason` (`d.get("class"), d.get("reason")`). Never print a read's output, never redirect stderr into what you read (`2>&1`), and never add debug output that prints a page or a response. Report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
 5. **Check each result:**
    - an HTML read is confirmed by counts only: rows, columns, and how many cells parsed or failed. Never print the values;
    - the fields match the app. Ask the user to compare one item with what the app shows them;
