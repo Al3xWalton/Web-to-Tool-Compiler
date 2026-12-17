@@ -16,6 +16,29 @@ what is not, so you can decide what to build and run.
 - A built tool acts as you. It can do only what the website already lets you
   do, and only what it was built to do.
 
+## What the indexer can and can't reach
+
+`w2t-index` runs on a throwaway Chrome profile that it deletes at the end. You
+sign in there; it then follows links and `data-*` addresses only, 3 per kind.
+It views those pages as you.
+
+- **It records shapes, never values:** URL patterns (ids become `{id}`), JSON
+  and page layouts with types, header names and storage key patterns. Labels
+  are kept only when short and plain. Control characters are stripped from
+  `index.md`, and escaped in `index.json`.
+- **Where a value comes from is compared, never kept.** Header, query,
+  cookie, storage and JSON values are hashed in memory with a per-run random
+  key, and only the match is written ("this header comes from that storage
+  field"). Short values are not compared.
+- **It never presses buttons or submits forms,** and it skips addresses that
+  look like sign-out, delete or other changes.
+- **It still views pages as you.** The site may log the visits or mark items
+  read.
+- **Its output can still describe your account.** A username or slug in a
+  path may show. Keep `index.json` and `index.md` out of git and do not share
+  them without checking them. Both files carry the full list of limits.
+- Files are written owner-only.
+
 ## Signing in
 
 - **You sign in yourself,** in the tool's own Chrome window, which opens with
@@ -42,28 +65,6 @@ what is not, so you can decide what to build and run.
   program running as you can sign as that identity. It changes your login
   keychain, so you run it yourself.
 
-## What the indexer records
-
-`w2t-index` runs on a throwaway Chrome profile that it deletes at the end. You
-sign in there; it then follows links and `data-*` addresses only, 3 per kind.
-
-- **It records shapes, never values:** URL patterns (ids become `{id}`), JSON
-  and page layouts with types, header names and storage key patterns. Labels
-  are kept only when short and plain. Control characters are stripped from
-  `index.md`, and escaped in `index.json`.
-- **Where a value comes from is compared, never kept.** Header, query,
-  cookie, storage and JSON values are hashed in memory with a per-run random
-  key, and only the match is written ("this header comes from that storage
-  field"). Short values are not compared.
-- **It never presses buttons or submits forms,** and it skips addresses that
-  look like sign-out, delete or other changes.
-- **It still views pages as you.** The site may log the visits or mark items
-  read.
-- **Its output can still describe your account.** A username or slug in a
-  path may show. Keep `index.json` and `index.md` out of git and do not share
-  them without checking them. Both files carry the full list of limits.
-- Files are written owner-only.
-
 ## Built tools
 
 - **Read-only by default.** A tool gets a write only if you ask for that
@@ -74,17 +75,28 @@ sign in there; it then follows links and `data-*` addresses only, 3 per kind.
   the result. This is a rule in the method, not code in the kit or the
   template, so check each built tool does it.
 - **Write tools are marked destructive** in their MCP annotations, so Claude
-  Code and Codex ask before each call. That prompt is the check. If you
-  allow-list the tool, or run your agent without prompts, the model can call it
-  unasked.
+  Code and Codex ask before each call. That prompt is the only check. If you
+  allow-list the tool, or run your agent without prompts, the model can call
+  it unasked.
 - **Third-party text** in results carries `untrusted_text: true`.
 
-## Secrets are never printed
+## Secrets
 
-A password, a cookie value, a token, a session or a Keychain export never goes
-to output, logs, errors or the index. In an MCP server stdout belongs to the
-protocol and logs go to stderr. The method also tells agents never to print
-environment variables or full process listings.
+- A password, a cookie value, a token, a session or a Keychain export never
+  goes to output, logs, errors or the index. In an MCP server stdout belongs
+  to the protocol and logs go to stderr.
+- The method also tells agents never to print environment variables or full
+  process listings.
+
+## Updating
+
+A built tool's `update --apply` runs `git pull --ff-only origin main` in the
+clone the tool was built from, then `make install`: it builds and runs
+whatever is on that repository's main branch. It refuses tracked local
+changes, a branch other than `main` and a detached HEAD, and never discards
+changes. It does not check what the pull brings in, so only apply updates if
+you trust the remote; `src/update.rs` shows exactly what it does. Updating
+w2t itself is `git pull --ff-only` in your clone: read what changed first.
 
 ## What is not protected
 
@@ -104,9 +116,6 @@ environment variables or full process listings.
   set keeps the session in owner-only files instead of the key store, so tests
   never touch the Keychain. Release builds do not contain it. Never set it
   outside tests.
-- **`update --apply` trusts the tool's repository.** In a built tool it pulls
-  `origin/main` and runs `make install`, so whoever can push there can change
-  what you install.
 - **Agents can be wrong or manipulated.** The write prompt is the one check
   between a model and your account, and a site's content could try to steer an
   agent.
@@ -124,4 +133,4 @@ issue for a security problem.
 
 ## Supported versions
 
-Only the latest `main`.
+Only the latest release.

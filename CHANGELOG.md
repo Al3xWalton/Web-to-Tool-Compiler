@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Licence:** w2t is now MIT only; 0.1.0 was MIT OR Apache-2.0. The tool
+  template is MIT only too. Tools already built keep their own licence.
+- **`SETUP.md` and `UPDATE.md`,** for agents: they install and update w2t
+  itself, and the README's set-up and update sentences point at them.
+- **README.md and SECURITY.md** are laid out in a plainer, fixed order.
+
 ## 0.1.0 (2026-12-17)
 
 w2t, the Web-to-Tool Compiler, is a method a coding agent follows to build a
