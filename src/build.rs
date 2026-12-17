@@ -48,7 +48,8 @@ pub fn stamp() {
 }
 
 /// The instruction lines [`stamp`] prints for the crate at `manifest_dir`:
-/// `cargo:rerun-if-changed` for each watched path that exists, then
+/// `cargo:rerun-if-changed` for each watched path that exists (and, in a
+/// repository, `.git/logs/HEAD` even when it does not yet), then
 /// `cargo:rustc-env` for `W2T_COMMIT`, `W2T_COMMIT_DATE`, `W2T_DIRTY` and
 /// `W2T_SOURCE_DIR`.
 ///
@@ -63,10 +64,14 @@ pub fn stamp_lines(manifest_dir: &Path) -> Vec<String> {
     let root = found.unwrap_or(manifest_dir);
     let ask = |args: &[&str]| found.and_then(|_| git(root, args));
 
+    // With a repository, `.git/logs/HEAD` is watched even before it exists:
+    // a repository with no commits has none, and Cargo reruns the script on
+    // every build while a watched path is missing, so the first commit
+    // restamps. Other absent paths are skipped.
     let mut lines: Vec<String> = WATCHED
         .iter()
         .map(|p| root.join(p))
-        .filter(|p| p.exists())
+        .filter(|p| p.exists() || (found.is_some() && p.ends_with(".git/logs/HEAD")))
         .map(|p| format!("cargo:rerun-if-changed={}", p.display()))
         .collect();
 
@@ -309,6 +314,20 @@ mod tests {
         assert!(watched("Cargo.toml"));
         assert!(!watched("Cargo.lock"), "absent paths are not watched");
         assert!(!watched("crates"));
+    }
+
+    #[test]
+    fn a_repo_with_no_commits_still_watches_the_commit_log() {
+        let s = Scratch::new();
+        run_git(&s.0, &["init", "-q"]);
+        let lines = stamp_lines(&s.0);
+        let want = format!(
+            "cargo:rerun-if-changed={}",
+            s.0.join(".git/logs/HEAD").display()
+        );
+        assert!(!s.0.join(".git/logs/HEAD").exists());
+        assert!(lines.contains(&want), "{lines:?}");
+        assert_eq!(value(&lines, "W2T_COMMIT"), "");
     }
 
     #[test]
