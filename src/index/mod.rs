@@ -61,9 +61,10 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 7] = [
+pub const LIMITS: [&str; 8] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
     "Only what was visited: an endpoint that was not requested is not listed.",
+    "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
     "Exploration follows links only; anything behind a button or form is missed unless the user clicks it with --keep-open.",
     "Requests to origins other than the app's are counted, nothing more.",
     "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",

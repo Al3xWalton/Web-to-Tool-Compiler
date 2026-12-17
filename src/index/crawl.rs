@@ -29,7 +29,7 @@ use super::record::Stop;
 /// Words that mark a link as one that could change the account or end the
 /// session. A link whose path or query (lowercased, percent-decoded) contains
 /// any of them is never visited.
-pub const UNSAFE_WORDS: [&str; 28] = [
+pub const UNSAFE_WORDS: [&str; 30] = [
     "logout",
     "log_out",
     "log-out",
@@ -58,6 +58,10 @@ pub const UNSAFE_WORDS: [&str; 28] = [
     "decline",
     "masquerade",
     "impersonate",
+    // Tool-launch pages auto-submit a form that sends the user's identity to
+    // a third party, which can create an account there.
+    "launch",
+    "external_tool",
 ];
 
 /// File extensions that are downloads or media, not pages.
@@ -640,9 +644,12 @@ mod tests {
             "decline",
             "masquerade",
             "impersonate",
+            "launch",
+            "external_tool",
         ] {
             assert!(UNSAFE_WORDS.contains(&word), "{word}");
         }
+        assert_eq!(UNSAFE_WORDS.len(), 30, "the list and this test agree");
     }
 
     #[test]

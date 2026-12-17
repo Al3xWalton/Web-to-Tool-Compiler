@@ -29,7 +29,8 @@ cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--or
 Before you start it, tell the user exactly what to do:
 
 1. Sign in yourself. You do the password and MFA; I never see them.
-2. Leave the window alone. It says "Signed in. Exploring the app" and then, when done, "Finished exploring"; Chrome closes by itself.
+2. Opening a page counts as viewing it, so the app may mark items read or log the visits.
+3. Leave the window alone. It says "Signed in. Exploring the app" and then, when done, "Finished exploring"; Chrome closes by itself.
 
 It visits up to 3 pages of each kind (by URL pattern), about one a second. When it finishes it prints `Wrote <dir>/index.json and index.md: N endpoints from M pages.`
 
@@ -69,5 +70,6 @@ Take from it:
 - Only 2xx JSON under 5 MB gets a layout.
 - Writes are recorded but never exercised.
 - Real MFA, CSRF tokens and cookie rotation are untried.
+- Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.
 - Exploration follows links only; anything behind a button or form is missed unless the user clicks it with `--keep-open`.
 - Only the pages visited are listed: up to 3 per kind, `--max-pages` in all, and a session that ends stops the exploring (the index says why in `crawl.stopped_because`).
