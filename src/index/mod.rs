@@ -146,6 +146,17 @@ pub struct WhoAmI {
     pub score: u32,
 }
 
+/// A selector candidate and how many signed-in pages it was seen on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectorShare {
+    /// The selector.
+    pub selector: String,
+    /// The signed-in page patterns it is on.
+    pub pages: u64,
+    /// The signed-in page patterns counted: with a landmark and a 2xx load.
+    pub of: u64,
+}
+
 /// An origin that is not the app's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OtherOrigin {
@@ -188,9 +199,9 @@ pub struct Index {
     pub endpoints: Vec<Endpoint>,
     /// Who-am-I candidates, likeliest first.
     pub who_am_i: Vec<WhoAmI>,
-    /// Selectors on every signed-in page and on no sign-in page, plainest
-    /// first.
-    pub selectors: Vec<String>,
+    /// Selectors on most signed-in pages (80% or more) and on no sign-in
+    /// page, highest share first, then plainest.
+    pub selectors: Vec<SelectorShare>,
     /// Requests to other origins, counted only.
     pub other_origins: Vec<OtherOrigin>,
     /// What the exploration did; absent when it was not run (`--no-crawl`).
@@ -536,30 +547,55 @@ impl IndexBuilder {
         }
     }
 
-    /// On every signed-in page seen and on no sign-in page; at most 10,
-    /// plainest first.
-    fn selector_candidates(&self) -> Vec<String> {
-        let signed: Vec<&BTreeSet<String>> = self
+    /// Selectors on at least 80% of the signed-in page patterns that have a
+    /// landmark and loaded with a 2xx status, and on no sign-in page.
+    /// Needs two such patterns. Highest share first, then plainest.
+    fn selector_candidates(&self) -> Vec<SelectorShare> {
+        let counted: Vec<&BTreeSet<String>> = self
             .landmarks
-            .values()
-            .filter(|(sign_in, _)| !sign_in)
-            .map(|(_, s)| s)
-            .collect();
-        let Some((first, rest)) = signed.split_first() else {
-            return Vec::new();
-        };
-        let mut out: Vec<String> = first
             .iter()
-            .filter(|s| rest.iter().all(|set| set.contains(*s)))
-            .filter(|s| {
+            .filter(|(page, (sign_in, set))| {
+                !sign_in
+                    && !set.is_empty()
+                    && self
+                        .pages
+                        .get(*page)
+                        .is_some_and(|p| p.statuses.iter().any(|s| (200..300).contains(s)))
+            })
+            .map(|(_, (_, set))| set)
+            .collect();
+        let n = counted.len() as u64;
+        if n < 2 {
+            return Vec::new();
+        }
+        let mut seen: BTreeMap<&String, u64> = BTreeMap::new();
+        for set in &counted {
+            for s in *set {
+                *seen.entry(s).or_default() += 1;
+            }
+        }
+        let mut out: Vec<SelectorShare> = seen
+            .into_iter()
+            // pages / n >= 0.8, in integers.
+            .filter(|(_, pages)| pages * 5 >= n * 4)
+            .filter(|(s, _)| {
                 !self
                     .landmarks
                     .values()
                     .any(|(sign_in, set)| *sign_in && set.contains(*s))
             })
-            .cloned()
+            .map(|(s, pages)| SelectorShare {
+                selector: s.clone(),
+                pages,
+                of: n,
+            })
             .collect();
-        out.sort_by(|a, b| (plainness(a), a.len(), a).cmp(&(plainness(b), b.len(), b)));
+        out.sort_by(|a, b| {
+            let (x, y) = (&a.selector, &b.selector);
+            b.pages
+                .cmp(&a.pages)
+                .then((plainness(x), x.len(), x).cmp(&(plainness(y), y.len(), y)))
+        });
         out.truncate(MAX_SELECTORS);
         out
     }
@@ -776,7 +812,10 @@ impl Index {
             md.push_str("None.\n");
         }
         for s in &self.selectors {
-            md.push_str(&format!("- `{s}`\n"));
+            md.push_str(&format!(
+                "- `{}`: on {} of {} signed-in pages\n",
+                s.selector, s.pages, s.of
+            ));
         }
         md.push_str("\n## Other origins\n\n");
         if self.other_origins.is_empty() {

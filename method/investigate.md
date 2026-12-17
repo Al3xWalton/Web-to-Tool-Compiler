@@ -47,7 +47,7 @@ Read `evidence/index.md`, and `index.json` for detail. `index.md` has:
 Take from it:
 - **The reads.** For each candidate read, find the `{id}` pattern the exploring (or the user's clicks) produced with a count of 3 or more: A and B teach the read, C checks it ([operations.md](operations.md)). Record the pattern, count and layout as the row's evidence.
 - **The who-am-I read.** The first who-am-I candidate whose layout holds the account's name or id. None listed means the app has none: say so in the table ([build.md](build.md)).
-- **The signed-in selector.** The plainest candidate: an id first (`#…`), then a tag with an attribute, then a bare tag. A candidate is on every signed-in page visited and on no sign-in page. The user's first `auth login` proves it ([test.md](test.md)). With no candidates, run again with `--keep-open`.
+- **The signed-in selector.** The plainest candidate: an id first (`#…`), then a tag with an attribute, then a bare tag. A candidate is on most signed-in pages (80% or more) and on no sign-in page; prefer the highest share, then the plainest. The user's first `auth login` proves it ([test.md](test.md)). With no candidates, run again with `--keep-open`.
 - **`cookie_urls`.** The app's origin, plus any other origin the reads use ([build.md](build.md)).
 - **Other origins.** Their counts show whether the app's API lives elsewhere. If a large count looks like the app's own API, run again with `--origin` for it. Never guess it.
 

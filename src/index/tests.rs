@@ -264,35 +264,155 @@ fn who_am_i_candidates_are_scored_and_sorted() {
     );
 }
 
+fn sv(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| (*x).to_string()).collect()
+}
+
+/// A signed-in page that loaded with `status` and has these landmarks.
+fn page(b: &mut IndexBuilder, path: &str, status: u16, sels: &[&str]) {
+    let url = format!("https://notes.example.com{path}");
+    b.document(&url, status);
+    b.landmarks(&url, sv(sels));
+}
+
+fn shares(idx: &Index) -> Vec<(&str, u64, u64)> {
+    idx.selectors
+        .iter()
+        .map(|s| (s.selector.as_str(), s.pages, s.of))
+        .collect()
+}
+
 #[test]
-fn selector_candidates_are_common_to_signed_in_pages_and_absent_from_sign_in() {
+fn selector_candidates_are_on_most_signed_in_pages_and_absent_from_sign_in() {
     let mut b = builder();
-    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-    b.landmarks(
-        "https://notes.example.com/Login?next=1",
-        s(&["#sign-in-form", "div", "nav"]),
+    page(
+        &mut b,
+        "/Login?next=1",
+        200,
+        &["#sign-in-form", "div", "nav"],
     );
-    b.landmarks(
-        "https://notes.example.com/dashboard",
-        s(&[
+    page(
+        &mut b,
+        "/dashboard",
+        200,
+        &[
             "nav",
             "#global_nav",
             "[role=\"banner\"]",
             "main",
             "#only-here",
             "body > bad",
-        ]),
+        ],
     );
-    b.landmarks(
-        "https://notes.example.com/notes/4",
-        s(&["nav", "#global_nav", "[role=\"banner\"]", "main", "div"]),
+    page(
+        &mut b,
+        "/notes/4",
+        200,
+        &["nav", "#global_nav", "[role=\"banner\"]", "main", "div"],
     );
-    b.landmarks("https://cdn.example.com/x", s(&["#other-origin"]));
+    b.landmarks("https://cdn.example.com/x", sv(&["#other-origin"]));
     let idx = b.finish();
-    // `nav` is on the sign-in page, `div` and `#only-here` are not common.
+    // `nav` is on the sign-in page; `div` and `#only-here` are on 1 of 2.
     assert_eq!(
-        idx.selectors,
-        vec!["#global_nav", "[role=\"banner\"]", "main"]
+        shares(&idx),
+        vec![
+            ("#global_nav", 2, 2),
+            ("[role=\"banner\"]", 2, 2),
+            ("main", 2, 2)
+        ]
+    );
+}
+
+#[test]
+fn a_selector_on_nine_of_ten_pages_qualifies_and_seven_of_ten_does_not() {
+    let mut b = builder();
+    for i in 0..10 {
+        let mut sels = vec!["main"];
+        if i < 9 {
+            sels.push("#header");
+        }
+        if i < 7 {
+            sels.push("#sidebar");
+        }
+        page(&mut b, &format!("/p{i}"), 200, &sels);
+    }
+    let idx = b.finish();
+    assert_eq!(shares(&idx), vec![("main", 10, 10), ("#header", 9, 10)]);
+}
+
+#[test]
+fn four_of_five_qualifies() {
+    let mut b = builder();
+    for i in 0..5 {
+        page(
+            &mut b,
+            &format!("/p{i}"),
+            200,
+            if i < 4 { &["nav"] } else { &["main"] },
+        );
+    }
+    assert_eq!(shares(&b.finish()), vec![("nav", 4, 5)]);
+}
+
+#[test]
+fn pages_without_landmarks_or_a_2xx_load_do_not_count() {
+    let mut b = builder();
+    page(&mut b, "/a", 200, &["#header"]);
+    page(&mut b, "/b", 200, &["#header"]);
+    // No landmarks at all.
+    b.document("https://notes.example.com/json", 200);
+    page(&mut b, "/empty", 200, &[]);
+    // Landmarks, but never a 2xx load.
+    page(&mut b, "/missing", 404, &["main"]);
+    page(&mut b, "/denied", 406, &["main"]);
+    // Landmarks with no recorded load.
+    b.landmarks("https://notes.example.com/unloaded", sv(&["main"]));
+    let idx = b.finish();
+    assert_eq!(shares(&idx), vec![("#header", 2, 2)]);
+
+    // A page that failed once and loaded once still counts.
+    let mut b = builder();
+    page(&mut b, "/a", 500, &["#header"]);
+    b.document("https://notes.example.com/a", 200);
+    page(&mut b, "/b", 200, &["#header"]);
+    assert_eq!(shares(&b.finish()), vec![("#header", 2, 2)]);
+}
+
+#[test]
+fn a_selector_also_on_a_sign_in_page_is_out() {
+    let mut b = builder();
+    page(&mut b, "/login", 200, &["#header", "#global_nav"]);
+    for i in 0..4 {
+        page(&mut b, &format!("/p{i}"), 200, &["#header", "#global_nav"]);
+    }
+    let idx = b.finish();
+    assert!(idx.selectors.is_empty());
+}
+
+#[test]
+fn fewer_than_two_counted_pages_gives_no_candidates() {
+    let mut b = builder();
+    page(&mut b, "/a", 200, &["#header"]);
+    assert!(b.finish().selectors.is_empty());
+    let mut b = builder();
+    page(&mut b, "/a", 200, &["#header"]);
+    page(&mut b, "/b", 404, &["#header"]);
+    assert!(b.finish().selectors.is_empty());
+}
+
+#[test]
+fn selector_candidates_are_ordered_by_share_then_plainness() {
+    let mut b = builder();
+    for i in 0..5 {
+        let mut sels = vec!["#zz", "main"];
+        if i < 4 {
+            sels.push("#aa");
+        }
+        page(&mut b, &format!("/p{i}"), 200, &sels);
+    }
+    assert_eq!(
+        shares(&b.finish()),
+        vec![("#zz", 5, 5), ("main", 5, 5), ("#aa", 4, 5)]
     );
 }
 
@@ -305,15 +425,36 @@ fn selector_candidates_are_capped_and_ordered_plainest_first() {
         .collect();
     sels.extend((0..8).map(|i| format!("#id{}", "y".repeat(i + 1))));
     sels.extend(["banner", "navigation", "main", "contentinfo"].map(|r| format!("[role=\"{r}\"]")));
-    b.landmarks("https://notes.example.com/a", sels.clone());
+    for path in ["/a", "/b"] {
+        let url = format!("https://notes.example.com{path}");
+        b.document(&url, 200);
+        b.landmarks(&url, sels.clone());
+    }
     let idx = b.finish();
     assert_eq!(idx.selectors.len(), 10);
-    assert!(idx.selectors[..8].iter().all(|s| s.starts_with('#')));
-    assert!(idx.selectors[8].starts_with("[role="));
-    assert!(idx.selectors[9].starts_with("[role="));
+    assert!(
+        idx.selectors[..8]
+            .iter()
+            .all(|s| s.selector.starts_with('#'))
+    );
+    assert!(idx.selectors[8].selector.starts_with("[role="));
+    assert!(idx.selectors[9].selector.starts_with("[role="));
     let mut none = builder();
     none.landmarks("https://notes.example.com/login", vec!["#a".into()]);
     assert!(none.finish().selectors.is_empty());
+}
+
+#[test]
+fn markdown_reports_the_selector_share() {
+    let mut b = builder();
+    for i in 0..3 {
+        page(&mut b, &format!("/p{i}"), 200, &["#header"]);
+    }
+    let md = b.finish().to_markdown();
+    assert!(
+        md.contains("- `#header`: on 3 of 3 signed-in pages"),
+        "{md}"
+    );
 }
 
 #[test]
@@ -556,6 +697,11 @@ fn fake_app_index() -> Index {
         "https://notes.example.com/dashboard",
         vec!["#global_nav".into(), "nav".into()],
     );
+    b.document("https://notes.example.com/notes", 200);
+    b.landmarks(
+        "https://notes.example.com/notes",
+        vec!["#global_nav".into(), "main".into()],
+    );
     get(
         &mut b,
         "https://notes.example.com/api/v1/users/self?access_token=sk_live_ABC123xyz&include[]=avatar",
@@ -703,7 +849,7 @@ fn markdown_for_a_small_app() {
             "## Who-am-I candidates\n\n- `GET https://notes.example.com/api/v1/users/self`"
         )
     );
-    assert!(md.contains("- `#global_nav`"));
+    assert!(md.contains("- `#global_nav`: on 2 of 2 signed-in pages"));
     assert!(md.contains("`https://tracker.example.com`: 1 requests"));
     assert!(md.contains("Values are never recorded"));
     assert!(md.contains("a username or slug in a path may still show"));

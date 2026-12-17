@@ -33,7 +33,7 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Signs in, loads `/notes`, clicks two notes, loads `/notes` again, then
+/// Signs in, loads `/notes`, clicks two notes, loads `/notes` again, loads `/settings`, then
 /// closes every tab. `browser` is a handle on the browser the recorder watches.
 async fn play_the_user(browser: &Browser, page: &Page, base: &str) -> TestResult {
     let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
@@ -57,6 +57,9 @@ async fn play_the_user(browser: &Browser, page: &Page, base: &str) -> TestResult
     pause(600).await;
     // A full page load, as when the user reloads.
     page.goto(format!("{base}/notes")).await?;
+    pause(1500).await;
+    // A second signed-in page, so a selector can be on most of them.
+    page.goto(format!("{base}/settings")).await?;
     pause(1500).await;
     for page in browser.pages().await? {
         let _ = page.close().await;
@@ -114,7 +117,10 @@ fn assert_index(index: &Index, base: &str) {
         "the sign-in page is marked"
     );
     assert!(
-        index.selectors.iter().any(|s| s == "#notes"),
+        index
+            .selectors
+            .iter()
+            .any(|s| s.selector == "main" && s.pages == 2 && s.of == 2),
         "selectors: {:?}",
         index.selectors
     );
@@ -240,11 +246,10 @@ async fn index_run_writes_the_index_and_removes_the_profile() -> TestResult {
     assert_no_values(&out);
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
-    assert!(
-        json["selectors"]
-            .as_array()
-            .is_some_and(|s| s.iter().any(|v| v == "#notes"))
-    );
+    assert!(json["selectors"].as_array().is_some_and(|s| {
+        s.iter()
+            .any(|v| v["selector"] == "main" && v["pages"].is_u64() && v["of"].is_u64())
+    }));
 
     // The leftover of a killed run is swept when the next run starts.
     let parent = index::flow::profile_parent();
