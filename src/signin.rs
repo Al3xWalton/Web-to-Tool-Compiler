@@ -881,6 +881,9 @@ enum Stop {
     TimedOut(String),
     /// A key the tool wanted was not set on its origin.
     KeyMissing(String),
+    /// More entries matched than the kit captures; holds the match's words and
+    /// the count, never a value.
+    TooMany(String),
     /// Chrome could not be read or driven.
     Unreadable(String),
 }
@@ -923,6 +926,14 @@ fn stop_error(stop: &Stop, tool: &str, timeout: Duration, cleanup: Option<(bool,
             format!(
                 "The app may have changed what it stores. Tell the user instead of \
                  guessing; `{tool} update` may have a fix."
+            ),
+        ),
+        Stop::TooMany(what) => (
+            format!("{what}, more than the {MAX_MATCHES_PER_PATTERN} the kit captures"),
+            format!(
+                "Capturing only some of them could drop the token the tool needs, so \
+                 nothing was kept. Tell the user instead of guessing: the tool's match \
+                 needs a narrower `contains` string; `{tool} update` may have a fix."
             ),
         ),
         Stop::Unreadable(why) => (
@@ -1301,6 +1312,13 @@ async fn capture(page: &Page, what: &Capture) -> std::result::Result<Captured, S
         });
     }
     for m in &what.storage_matches {
+        let count = matching_keys(page, m, url.as_deref()).await.len();
+        if count > MAX_MATCHES_PER_PATTERN {
+            return Err(Stop::TooMany(format!(
+                "{count} entries matched the {}",
+                m.describe()
+            )));
+        }
         let found = matching_entries(page, m, url.as_deref(), MAX_MATCHES_PER_PATTERN).await;
         if found.is_empty() {
             return Err(Stop::KeyMissing(format!(
@@ -1589,6 +1607,22 @@ mod tests {
         assert!(evaluate(&checks, &s).is_err());
         s.matched.insert(m);
         assert!(evaluate(&checks, &s).is_ok());
+    }
+
+    #[test]
+    fn too_many_matches_fail_naming_the_strings_and_the_count() {
+        let m = StorageMatch::local(APP, &["-accesstoken-", "t1"]);
+        let (reason, next) = reason_and_next(stop_error(
+            &Stop::TooMany(format!("{} entries matched the {}", 21, m.describe())),
+            "mytool",
+            Duration::from_secs(60),
+            Some((true, Path::new("/p"))),
+        ));
+        assert!(reason.contains("21 entries"), "{reason}");
+        assert!(reason.contains("\"-accesstoken-\" and \"t1\""), "{reason}");
+        assert!(reason.contains("more than the 20"), "{reason}");
+        assert!(reason.contains("were cleared"), "{reason}");
+        assert!(next.contains("narrower"), "{next}");
     }
 
     #[test]
@@ -1973,6 +2007,15 @@ mod tests {
                                          </script></body></html>"
                                     ),
                                 )
+                            } else if request.starts_with("GET /many ") {
+                                (
+                                    String::new(),
+                                    "<html><body><div id=\"t\">t</div><script>\
+                                     for(var i=0;i<21;i++){sessionStorage.setItem(\
+                                     \"k\"+i+\"-many-x\",\"zq-many-value-\"+i);}\
+                                     </script></body></html>"
+                                        .into(),
+                                )
                             } else if request.starts_with("GET /blank ") {
                                 (
                                     String::new(),
@@ -2205,6 +2248,24 @@ mod tests {
         // many localStorage keys contain the pattern sees none.
         let gone = spec_for(&server, "/blank", "#b[data-access=\"0\"]", &[]);
         run_blocking(&runtime, &gone, &options).unwrap();
+
+        // More entries than the cap fail the sign-in, naming the strings and
+        // the count, never a value; the entries are still cleared.
+        let many = StorageMatch::session(&origin, &["-many-"]);
+        let many_spec = SignIn::new(
+            "w2t-test",
+            server.url("/many"),
+            SignedIn::new().page_past_sign_in("127.0.0.1", &["/login"], "#t"),
+            Capture {
+                storage_matches: vec![many],
+                ..Capture::default()
+            },
+        );
+        let (reason, _) = reason_and_next(run_blocking(&runtime, &many_spec, &short).unwrap_err());
+        assert!(reason.contains("21 entries"), "{reason}");
+        assert!(reason.contains("\"-many-\""), "{reason}");
+        assert!(reason.contains("were cleared"), "{reason}");
+        assert!(!reason.contains("zq-many-value"), "{reason}");
 
         // A match that finds nothing fails like a missing key, naming the
         // strings and no value.
