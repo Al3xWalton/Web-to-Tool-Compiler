@@ -35,9 +35,9 @@ cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--si
 - Wait for the run to exit, even if a shell tool backgrounds it. Never start a second run while one is going.
 - `--sign-in-path` is a path prefix of the sign-in page. Give every prefix the app uses.
 - `--out` replaces `index.json` and `index.md` in that folder. For a second run use a new folder, for example `evidence/run-2`.
-- `--max-pages` caps the pages explored (default 150, at most 500). `--no-crawl` records only the sign-in, with no exploring; the user never browses for the indexer.
+- `--max-pages` caps the pages explored (default 150, at most 500). `--no-crawl` does no exploring: it records what the user visits by hand until they close the window. The method never asks the user to do this; if a read is missing, report the gap.
 - **How "signed in" is decided:** the start tab rests about 3 s on an app page outside the sign-in paths. A token app that signs in by script and redirects through another origin is normal. A non-zero exit with `crawl.last_seen` (where the window was last seen) tells "the user didn't sign in" from "w2t didn't notice": if the user did sign in, add the missing `--sign-in-path`, or report an indexer gap.
-- It opens a visible Chrome on a throwaway profile. It refuses to start if the profile folder is left over from a failed run.
+- It opens a visible Chrome on a throwaway profile. It removes profile folders left by earlier failed runs before it starts. If one cannot be removed, the run stops and names it.
 
 Suggest `--max-pages 40` for a first crawl. Before you start it, tell the user exactly what to do:
 

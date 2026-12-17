@@ -20,6 +20,8 @@ kit and indexer it uses. Nothing is released yet; this is what exists.
 - **An example tool, `demo`,** in `examples/`, built only on the kit, with a
   fake app and an end-to-end test.
 - **Tried on:** three real websites, two that sign in with cookies and one
-  with renewing tokens.
+  with renewing tokens. The second and third were built by a fresh agent
+  following the method, with the person only signing in; the first was built
+  while the method was still being fixed.
 - **Not yet seen:** token renewal on a real session over an hour old, sign-in
   on Linux, and the method followed by Codex or Cursor.

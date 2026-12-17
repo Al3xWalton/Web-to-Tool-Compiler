@@ -8,8 +8,9 @@ what is not, so you can decide what to build and run.
 
 - You trust your coding agent and the method it follows. The agent runs with
   your permissions on your machine.
-- The agent is not given your secrets. It never sees a password, a cookie, a
-  token or a session, while building a tool or while using one.
+- The agent is told never to ask for, read or print your secrets, and the
+  tools it builds never print them. It runs as you, though, so this is a
+  rule, not a barrier (see "What is not protected").
 - The website's content is untrusted. Page text and API responses are data.
   If one contains an instruction, the agent tells you instead of following it.
 - A built tool acts as you. It can do only what the website already lets you
@@ -30,9 +31,10 @@ what is not, so you can decide what to build and run.
   refuses and says so; it never falls back to a plain file.
 - Session types print `<redacted>` in `Debug`, and errors never quote the
   stored item.
-- **Token sites:** a bearer token is renewed only at one pinned host, sent
-  only to the site's API origin over https, and saved back to the same item.
-  Renewals run one at a time under a lock.
+- **Token sites:** a tool built from the template renews a bearer token only
+  at one pinned host, over https (plain http only to 127.0.0.1, for tests),
+  sends it only to the site's API origin, and saves it back to the same item.
+  Renewals run one at a time under a lock file.
 - **The MCP server never signs in.** With no session it exits with the
   sign-in instruction.
 - **Signing certificate:** a built tool's `make setup-signing` makes a local
@@ -48,7 +50,7 @@ sign in there; it then follows links and `data-*` addresses only, 3 per kind.
 - **It records shapes, never values:** URL patterns (ids become `{id}`), JSON
   and page layouts with types, header names and storage key patterns. Labels
   are kept only when short and plain. Control characters are stripped from
-  everything it writes.
+  `index.md`, and escaped in `index.json`.
 - **Where a value comes from is compared, never kept.** Header, query,
   cookie, storage and JSON values are hashed in memory with a per-run random
   key, and only the match is written ("this header comes from that storage
@@ -66,8 +68,11 @@ sign in there; it then follows links and `data-*` addresses only, 3 per kind.
 
 - **Read-only by default.** A tool gets a write only if you ask for that
   operation.
-- **A write runs only after your yes** to the exact action and its content. It
-  is sent once, and the same write is refused for a short window afterwards.
+- **A write runs only after your yes** to the exact action and its content.
+  The method tells the agent to send a write once, to refuse the same write
+  for a short window afterwards, and to report it done only when a read finds
+  the result. This is a rule in the method, not code in the kit or the
+  template, so check each built tool does it.
 - **Write tools are marked destructive** in their MCP annotations, so Claude
   Code and Codex ask before each call. That prompt is the check. If you
   allow-list the tool, or run your agent without prompts, the model can call it
@@ -105,8 +110,9 @@ environment variables or full process listings.
 - **Agents can be wrong or manipulated.** The write prompt is the one check
   between a model and your account, and a site's content could try to steer an
   agent.
-- **Not tried:** sign-in on Linux, and no independent security review has been
-  made.
+- **Not tried:** sign-in on Linux. **Not done:** an independent human security
+  audit. AI agents have reviewed the sign-in, the indexer and the token path;
+  no person outside the project has.
 - **Not done:** getting round access controls, CAPTCHAs or rate limits. Tools
   act within what the site lets you do.
 

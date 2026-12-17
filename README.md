@@ -5,8 +5,9 @@ server for one website you sign in to: the Web-to-Tool Compiler, `w2t`. A
 tool it builds gives you a `<name>` command and `<name>-mcp`, an MCP server
 with the same tools, so an agent can answer questions like `what is on my
 account page?` from the real site. Built tools only read, unless you ask for
-a specific write, and a write runs only after you say yes to that exact
-action. See [SECURITY.md](SECURITY.md) for what is and isn't protected.
+a specific write, and the method tells the agent to run a write only after you
+say yes to that exact action (your agent's prompt is the check). See
+[SECURITY.md](SECURITY.md) for what is and isn't protected.
 
 **Build a tool with an agent.** Paste this into Claude Code, Codex or Cursor,
 with the website you want a tool for:
@@ -40,8 +41,8 @@ accept that:
 - a coding agent: Claude Code, Codex or Cursor (only to build a tool by
   following the method)
 
-On Linux the kit builds and its tests run in CI, but sign-in has not been
-tried there. Windows is not supported.
+On Linux the kit is built and tested in CI, but sign-in has not been tried
+there. Windows is not supported.
 
 ## To use
 
@@ -96,14 +97,16 @@ leads through [investigate](method/investigate.md),
 - `method/new-tool.sh <target-dir> <name> "<App>" <app-url> ["<owner>"]`: copy
   `method/templates/tool/` to a new folder, fill in the names and run
   `git init` there (no remote, no commit). `<name>` matches
-  `^[a-z][a-z0-9-]*$`. `<owner>` defaults to `git config user.name`.
+  `^[a-z][a-z0-9-]*$`. `<owner>` defaults to `git config user.name` (the
+  script stops if neither is set).
 - `--help`: see every option (`cargo run --release --bin w2t-index -- --help`).
 
 ## What it has been tried on
 
 It has been tried on three real websites, none of them named here: two that
-sign in with cookies and one with tokens that renew. On each, a fresh agent
-built a working tool from the method while the person only signed in.
+sign in with cookies and one with tokens that renew. On the second and third,
+a fresh agent built a working tool from the method while the person only
+signed in. The first was built while the method was still being fixed.
 
 Not yet seen:
 
