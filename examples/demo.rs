@@ -14,7 +14,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use w2t_kit::cli::{
-    self, AuthCommand, McpCommand, OutputArgs, UpdateArgs, print_result, report_failure,
+    self, AuthCommand, McpCommand, OutputArgs, UpdateArgs, print_result, print_untrusted,
+    report_failure,
 };
 use w2t_kit::error::Result;
 use w2t_kit::install::{McpTool, sibling_mcp_path};
@@ -85,7 +86,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .iter()
                 .map(|n| format!("{}  {}\n    {}", n.id, n.title, n.body))
                 .collect();
-            print_result(&mut out, json, &notes, &human.join("\n"));
+            print_untrusted(&mut out, json, &notes, &human.join("\n"));
         }
         Command::Note { id } => {
             let session: DemoSession = store.load()?;
@@ -93,7 +94,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .note(&session.cookies, id)
                 .await?;
             let human = format!("{}  {}\n{}", note.id, note.title, note.body);
-            print_result(&mut out, json, &note, &human);
+            print_untrusted(&mut out, json, &note, &human);
         }
         Command::Auth(AuthCommand::Login { timeout }) => {
             let base = api::base_url();

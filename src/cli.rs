@@ -171,6 +171,23 @@ pub fn print_result(out: &mut impl Write, json: bool, value: &impl Serialize, hu
     }
 }
 
+/// Like [`print_result`], for a result that carries third-party text
+/// (titles, names, page content). With `json`, an object gains
+/// `untrusted_text: true`, as the MCP results do, so an agent reading the
+/// CLI's JSON treats the text as data. Without `json` the human text is
+/// printed unchanged.
+pub fn print_untrusted(out: &mut impl Write, json: bool, value: &impl Serialize, human: &str) {
+    if json {
+        let marked = match serde_json::to_value(value) {
+            Ok(v) => crate::mcp::mark_untrusted(v),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        print_result(out, true, &marked, human);
+    } else {
+        put(out, human);
+    }
+}
+
 /// Reports a failure and returns the exit code to use ([`EXIT_FAILURE`]).
 ///
 /// With `json`, `{class, reason, next}` goes to `out` (stdout) as JSON, so a
@@ -417,6 +434,7 @@ mod tests {
     use crate::update::Change;
     use clap::Parser;
     use clap::error::ErrorKind;
+    use serde_json::Value;
 
     #[derive(Debug, Parser)]
     #[command(name = "demo", version = "0.1.0 (1a2b3c4 2026-12-17)")]
@@ -804,5 +822,17 @@ mod tests {
                 .expect("string")
                 .contains("mcpServers")
         );
+    }
+
+    #[test]
+    fn print_untrusted_marks_json_and_leaves_human_text() {
+        let value = json!({"notes": ["a"]});
+        let mut out = Vec::new();
+        print_untrusted(&mut out, true, &value, "human");
+        let got: Value = serde_json::from_slice(&out).expect("json output");
+        assert_eq!(got, json!({"notes": ["a"], "untrusted_text": true}));
+        let mut out = Vec::new();
+        print_untrusted(&mut out, false, &value, "human");
+        assert_eq!(String::from_utf8(out).expect("utf8"), "human\n");
     }
 }

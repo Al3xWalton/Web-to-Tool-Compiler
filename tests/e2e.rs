@@ -5,10 +5,7 @@
 //!
 //! `cargo test` builds the examples first. The tool is told to keep its
 //! session in a temporary folder (the kit's debug-only test store), and the
-//! test seeds that folder by writing the file the store reads. It cannot go
-//! through `SessionStore` because that picks the folder from an environment
-//! variable of this process, and the crate forbids the `unsafe` that setting
-//! one needs.
+//! test seeds that folder with `SessionStore::test_store`.
 //!
 //! The real Chrome `auth login` is not run here: the kit's ignored sign-in
 //! test runs `signin::run` headless. This file checks the example's sign-in
@@ -34,14 +31,10 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use serde_json::{Value, json};
 use w2t_kit::mcp::read_only_annotations;
-use w2t_kit::session::Cookie;
+use w2t_kit::session::{Cookie, SessionStore};
 use w2t_kit::signin::Check;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-/// The account the children use, so a stray `W2T_KEYCHAIN_ACCOUNT` in the
-/// developer's shell cannot change which file they read.
-const ACCOUNT: &str = "e2e";
 
 /// An owner-only temporary folder, removed when dropped.
 struct TempDir(PathBuf);
@@ -69,6 +62,9 @@ impl Drop for TempDir {
 struct World {
     app: FakeApp,
     store: TempDir,
+    /// The account the seeded item is under; the children are told it, so a
+    /// stray `W2T_KEYCHAIN_ACCOUNT` in the developer's shell changes nothing.
+    account: String,
     sid: String,
 }
 
@@ -87,9 +83,7 @@ impl World {
                 expires: None,
             }],
         };
-        let file = world.store.0.join(format!("demo__{ACCOUNT}"));
-        std::fs::write(&file, serde_json::to_string(&session)?)?;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        SessionStore::test_store(api::TOOL, &world.store.0).save(&session)?;
         Ok(world)
     }
 
@@ -97,9 +91,14 @@ impl World {
     fn signed_out(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let app = FakeApp::start(0)?;
         let sid = app.new_session();
+        let store = TempDir::new(label)?;
+        let account = SessionStore::test_store(api::TOOL, &store.0)
+            .account()
+            .to_owned();
         Ok(Self {
             app,
-            store: TempDir::new(label)?,
+            store,
+            account,
             sid,
         })
     }
@@ -108,7 +107,7 @@ impl World {
     fn env(&self) -> Vec<(&'static str, String)> {
         vec![
             ("W2T_TEST_STORE_DIR", self.store.0.display().to_string()),
-            ("W2T_KEYCHAIN_ACCOUNT", ACCOUNT.into()),
+            ("W2T_KEYCHAIN_ACCOUNT", self.account.clone()),
             ("DEMO_URL", self.app.url()),
         ]
     }
@@ -384,6 +383,7 @@ fn cli_notes_as_json() -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let data: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(data["notes"].as_array().map(Vec::len), Some(3));
+    assert_eq!(data["untrusted_text"], json!(true));
     assert!(!text(&output.stdout).contains(&world.sid));
     assert!(!text(&output.stderr).contains(&world.sid));
 
@@ -391,6 +391,7 @@ fn cli_notes_as_json() -> TestResult {
     assert_eq!(one.status.code(), Some(0));
     let data: Value = serde_json::from_slice(&one.stdout)?;
     assert_eq!(data["id"], 2);
+    assert_eq!(data["untrusted_text"], json!(true));
     Ok(())
 }
 
