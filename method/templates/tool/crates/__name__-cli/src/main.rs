@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use app_api::{Client, GUIDE, Session, TOOL, base_url, mcp_tools, sign_in};
+use app_api::{
+    Client, GUIDE, Session, TOOL, base_url, load_session, mcp_tools, session_from_capture, sign_in,
+};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use w2t_kit::build::BuildInfo;
@@ -77,8 +79,9 @@ async fn run(cli: Cli) -> Result<()> {
     let store = SessionStore::new(TOOL);
     match cli.command {
         Command::Whoami => {
-            let session: Session = store.load()?;
-            let who = Client::new(&base_url())?.whoami(&session.cookies).await?;
+            let client = Client::new(&base_url())?;
+            let session = load_session(&store, &client).await?;
+            let who = client.whoami(session.auth()).await?;
             print_untrusted(&mut out, json, &who, &who.name);
         }
         Command::Auth(AuthCommand::Login { timeout }) => {
@@ -87,11 +90,10 @@ async fn run(cli: Cli) -> Result<()> {
             let captured = signin::run(&sign_in(&base)?, &options, cli::progress).await?;
             // FILL: if the app has no read that says who is signed in, drop the
             // call: save `Session::new(None, ..)` and print "Signed in." instead.
-            let who = Client::new(&base)?.whoami(&captured.cookies).await?;
-            store.save(&Session::new(
-                Some(who.name.clone()),
-                captured.cookies.clone(),
-            ))?;
+            let mut session = session_from_capture(&captured, None)?;
+            let who = Client::new(&base)?.whoami(session.auth()).await?;
+            session.user = Some(who.name.clone());
+            store.save(&session)?;
             let human = cli::signed_in_line(&who.name);
             print_result(
                 &mut out,

@@ -38,6 +38,18 @@ pub fn sign_in(base: &str) -> Result<SignIn> {
             // past all of them), and a CSS selector that exists only once
             // signed in (method/investigate.md, "The signed-in selector").
             .page_past_sign_in(host, &["/login"], "FILL-css-selector"),
+        // TOKEN APP (the index says a header's value comes from storage
+        // `...-accesstoken-...`) signs in by storage, with no selector:
+        //
+        //     let access = StorageMatch::session(base, &["-accesstoken-"]);
+        //     let refresh = StorageMatch::session(base, &["-refreshtoken-"]);
+        //     SignedIn::new().storage_match(access.clone())
+        //     ...
+        //     Capture { storage_matches: vec![access, refresh], ..Capture::default() }
+        //
+        // (`StorageMatch::local` for localStorage; `base` is the origin that
+        // owns the storage. Replace `.page_past_sign_in(..)` and `cookie_urls`
+        // with these, and use the same matches in `session_from_capture`.)
         Capture {
             // FILL: the URLs whose cookies to keep: every cookie Chrome would
             // send to them is copied, so list the app's base URL, plus its API

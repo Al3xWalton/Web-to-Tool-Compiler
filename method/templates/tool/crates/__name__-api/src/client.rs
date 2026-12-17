@@ -2,7 +2,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderValue, LINK, RETRY_AFTER, SERVER};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LINK,
+    RETRY_AFTER, SERVER,
+};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -33,10 +36,44 @@ pub struct Whoami {
     pub name: String,
 }
 
+/// How a request proves who is signed in: the app's cookies, or a bearer
+/// token (a token app, `method/investigate.md`). Neither is ever shown.
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    /// Send the cookies the kit's `cookie_header` picks for the app.
+    Cookies(&'a [Cookie]),
+    /// Send `Authorization: Bearer <token>`, and any [`SettingHeader`]s.
+    Bearer(&'a str),
+}
+
+impl std::fmt::Debug for Auth<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cookies(_) => "Auth::Cookies(<redacted>)",
+            Self::Bearer(_) => "Auth::Bearer(<redacted>)",
+        })
+    }
+}
+
+/// A header whose value is one field of the app's public settings JSON, read
+/// when first needed and never typed in (a gateway key, say).
+#[derive(Debug, Clone)]
+pub struct SettingHeader {
+    /// The header's name, e.g. `x-gateway-key`.
+    pub header: &'static str,
+    /// The settings JSON's URL.
+    pub url: String,
+    /// The dotted path to the value in it, e.g. `api.gatewayKey`.
+    pub path: &'static str,
+}
+
 /// The client for one app URL.
 pub struct Client {
     base: String,
     http: reqwest::Client,
+    /// Sent with a bearer token. Their values are read once, on first use.
+    settings_headers: Vec<SettingHeader>,
+    extra: tokio::sync::OnceCell<Vec<(HeaderName, HeaderValue)>>,
 }
 
 impl Client {
@@ -58,10 +95,92 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Http(e.without_url().to_string()))?;
+        let base = base.trim_end_matches('/').to_owned();
+        // TOKEN APP: the headers the API wants besides the token, each
+        // read from the public settings JSON at run time, e.g.
+        // `vec![SettingHeader { header: "x-gateway-key",
+        //     url: format!("{base}/settings.json"), path: "api.gatewayKey" }]`.
+        // A cookie app leaves this empty. If the API is on another origin,
+        // pass that origin as `base` (see method/build.md).
+        let settings_headers = Vec::new();
         Ok(Self {
-            base: base.trim_end_matches('/').to_owned(),
+            base,
             http,
+            settings_headers,
+            extra: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// This client, sending `header` (a field of the settings JSON) with every
+    /// bearer request. For tests; the tool's own set is in [`Client::new`].
+    #[must_use]
+    pub fn with_setting_header(mut self, header: SettingHeader) -> Self {
+        self.settings_headers.push(header);
+        self
+    }
+
+    /// One GET of a public JSON `url` (settings, say), no session sent. The
+    /// URL must be https, or http on 127.0.0.1. Errors say the status only.
+    pub(crate) async fn get_public(&self, url: &str) -> Result<serde_json::Value> {
+        crate::token::require_secure(url)?;
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| Error::Http(e.without_url().to_string()))?;
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            return Err(Error::Http(format!(
+                "The settings answered with status {status}"
+            )));
+        }
+        decode(response, "the settings").await
+    }
+
+    /// One POST of a form body (already encoded) to `url`, with `Origin` if
+    /// given. The response comes back unchecked, for the caller to read.
+    pub(crate) async fn post_form(
+        &self,
+        url: &str,
+        body: String,
+        origin: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let mut request = self
+            .http
+            .post(url)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request
+            .send()
+            .await
+            .map_err(|e| Error::Http(e.without_url().to_string()))
+    }
+
+    /// The extra headers for a bearer request, read from the settings once.
+    async fn extra_headers(&self) -> Result<&[(HeaderName, HeaderValue)]> {
+        self.extra
+            .get_or_try_init(|| async {
+                let mut headers = Vec::new();
+                for s in &self.settings_headers {
+                    let value = crate::token::read_setting(self, &s.url, s.path).await?;
+                    let mut value = HeaderValue::from_str(&value).map_err(|_| Error::Decode {
+                        what: s.path.to_owned(),
+                        detail: "the setting cannot be sent as a header".into(),
+                    })?;
+                    value.set_sensitive(true);
+                    let name = HeaderName::from_bytes(s.header.as_bytes()).map_err(|_| {
+                        Error::Input(format!("`{}` is not a header name", s.header))
+                    })?;
+                    headers.push((name, value));
+                }
+                Ok(headers)
+            })
+            .await
+            .map(Vec::as_slice)
     }
 
     /// Who is signed in.
@@ -74,13 +193,13 @@ impl Client {
     /// [`Error::SessionExpired`] on a 401 or redirect, [`Error::Refused`] on a 403,
     /// [`Error::Input`] on a 404, [`Error::Http`] on anything else,
     /// [`Error::Decode`] on a surprising answer.
-    pub async fn whoami(&self, cookies: &[Cookie]) -> Result<Whoami> {
+    pub async fn whoami(&self, auth: Auth<'_>) -> Result<Whoami> {
         // FILL: the app's real "who am I" endpoint, and the field its answer
         // holds the display name in (change `Whoami` to match).
-        self.get("/api/me", cookies).await
+        self.get("/api/me", auth).await
     }
 
-    /// One GET with the session's cookies; the answer decoded as `T`.
+    /// One GET with the session's credentials; the answer decoded as `T`.
     ///
     /// Use this for a read that answers one JSON value: an object, or a list
     /// the app never splits into pages. Use [`Client::get_list`] for a list it
@@ -88,16 +207,16 @@ impl Client {
     ///
     /// # Errors
     /// As [`Client::whoami`].
-    pub async fn get<T: DeserializeOwned>(&self, path: &str, cookies: &[Cookie]) -> Result<T> {
+    pub async fn get<T: DeserializeOwned>(&self, path: &str, auth: Auth<'_>) -> Result<T> {
         // FILL: the investigation says which reads answer one value (`get`)
         // and which answer a paged list (`get_list`); each read picks one.
         let response = self
-            .fetch(&format!("{}{path}", self.base), cookies, None)
+            .fetch(&format!("{}{path}", self.base), auth, None)
             .await?;
         decode(response, path).await
     }
 
-    /// One GET of a server-rendered page with the session's cookies; the HTML
+    /// One GET of a server-rendered page with the session's credentials; the HTML
     /// body as text. It sends `Accept: text/html` and otherwise behaves like
     /// [`Client::get`] (same User-Agent, status mapping and retry). A body
     /// over 5 MB, or one that is not UTF-8, is an error.
@@ -109,9 +228,9 @@ impl Client {
     /// # Errors
     /// As [`Client::whoami`]; also [`Error::Http`] if the body is over 5 MB and
     /// [`Error::Decode`] if it is not text.
-    pub async fn get_html(&self, path: &str, cookies: &[Cookie]) -> Result<String> {
+    pub async fn get_html(&self, path: &str, auth: Auth<'_>) -> Result<String> {
         let mut response = self
-            .fetch(&format!("{}{path}", self.base), cookies, Some("text/html"))
+            .fetch(&format!("{}{path}", self.base), auth, Some("text/html"))
             .await?;
         let mut body = Vec::new();
         loop {
@@ -148,7 +267,7 @@ impl Client {
     pub async fn get_list<T: DeserializeOwned>(
         &self,
         path: &str,
-        cookies: &[Cookie],
+        auth: Auth<'_>,
     ) -> Result<Vec<T>> {
         // FILL: if the app pages some other way (a cursor in the body, `?page=`
         // numbers), write that loop here instead of reading `Link`.
@@ -157,7 +276,7 @@ impl Client {
         let mut url = format!("{}{path}", self.base);
         let mut items = Vec::new();
         for page in 1..=MAX_PAGES {
-            let response = self.fetch(&url, cookies, None).await?;
+            let response = self.fetch(&url, auth, None).await?;
             let next = next_link(&response, &base_url);
             items.extend(decode::<Vec<T>>(response, path).await?);
             match next {
@@ -172,22 +291,19 @@ impl Client {
         )))
     }
 
-    /// One GET of `url` with the session's cookies; the response if the app
+    /// One GET of `url` with the session's credentials; the response if the app
     /// answered with success. `accept` replaces the default `Accept` header
     /// when it is `Some`. On 429 or 503 it waits (the `Retry-After`
     /// seconds, at most 30, else 2 s then 4 s) and tries again, up to 3 tries.
     async fn fetch(
         &self,
         url: &str,
-        cookies: &[Cookie],
+        auth: Auth<'_>,
         accept: Option<&'static str>,
     ) -> Result<reqwest::Response> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        let header = cookie_header(cookies, &self.base, now).ok_or(Error::SessionExpired)?;
+        let headers = self.auth_headers(auth).await?;
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut request = self.http.get(url).header(COOKIE, header.clone());
+            let mut request = self.http.get(url).headers(headers.clone());
             if let Some(accept) = accept {
                 request = request.header(ACCEPT, accept);
             }
@@ -207,6 +323,43 @@ impl Client {
             "The app is busy: it kept answering 429 or 503. Wait a minute, then try again".into(),
         ))
     }
+}
+
+impl Client {
+    /// The headers that carry the session: the cookie header, or the bearer
+    /// token plus the settings headers. All are marked sensitive. No usable
+    /// credentials is [`Error::SessionExpired`].
+    async fn auth_headers(&self, auth: Auth<'_>) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        match auth {
+            Auth::Cookies(cookies) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |d| d.as_secs_f64());
+                let header =
+                    cookie_header(cookies, &self.base, now).ok_or(Error::SessionExpired)?;
+                headers.insert(COOKIE, sensitive(&header)?);
+            }
+            Auth::Bearer(token) => {
+                if token.is_empty() {
+                    return Err(Error::SessionExpired);
+                }
+                headers.insert(AUTHORIZATION, sensitive(&format!("Bearer {token}"))?);
+                for (name, value) in self.extra_headers().await? {
+                    headers.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        Ok(headers)
+    }
+}
+
+/// `value` as a header value that debug output hides. A value that cannot be
+/// one means the saved session is damaged, which signing in again fixes.
+fn sensitive(value: &str) -> Result<HeaderValue> {
+    let mut v = HeaderValue::from_str(value).map_err(|_| Error::SessionExpired)?;
+    v.set_sensitive(true);
+    Ok(v)
 }
 
 /// How long to wait before try `attempt + 1`: the `Retry-After` seconds (at
@@ -285,7 +438,7 @@ async fn refusal_reason(mut response: reqwest::Response) -> String {
 
 /// `s` as a short fact: ASCII printable characters only, trimmed, at most
 /// [`FACT_LIMIT`] of them.
-fn fact(s: &str) -> String {
+pub(crate) fn fact(s: &str) -> String {
     let kept: String = s
         .chars()
         .filter(|c| c.is_ascii() && !c.is_ascii_control())
@@ -342,7 +495,10 @@ fn next_link(response: &reqwest::Response, base: &reqwest::Url) -> Option<String
 }
 
 /// The response body decoded as `T`; anything else is a [`Error::Decode`].
-async fn decode<T: DeserializeOwned>(response: reqwest::Response, path: &str) -> Result<T> {
+pub(crate) async fn decode<T: DeserializeOwned>(
+    response: reqwest::Response,
+    path: &str,
+) -> Result<T> {
     response.json().await.map_err(|_| Error::Decode {
         what: path.to_owned(),
         detail: "the answer was not the expected JSON".into(),
@@ -351,74 +507,8 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response, path: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::*;
-
-    /// The requests an app has seen, each as its text up to the blank line.
-    type Seen = Arc<Mutex<Vec<String>>>;
-
-    /// A raw HTTP reply: `status`, extra header lines, and `body`.
-    fn reply(status: &str, headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}",
-            body.len()
-        )
-    }
-
-    /// A reply with a JSON body.
-    fn json(status: &str, extra: &str, body: &str) -> String {
-        reply(
-            status,
-            &format!("content-type: application/json\r\n{extra}"),
-            body,
-        )
-    }
-
-    /// An app on localhost. `answer(n, base, request)` gives the raw reply to
-    /// the `n`th request (from 0); `base` is the app's own URL. It reads each
-    /// request up to the blank line, not with one `read`, which can return
-    /// half a request.
-    async fn app<F>(answer: F) -> std::io::Result<(String, Seen)>
-    where
-        F: Fn(usize, &str, &str) -> String + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let seen = Seen::default();
-        let (base, log) = (url.clone(), Arc::clone(&seen));
-        let answer = Arc::new(answer);
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let (base, log, answer) = (base.clone(), Arc::clone(&log), Arc::clone(&answer));
-                tokio::spawn(async move {
-                    let mut data = Vec::new();
-                    let mut buf = [0u8; 2048];
-                    while !data.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match socket.read(&mut buf).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => data.extend_from_slice(&buf[..n]),
-                        }
-                    }
-                    let request = String::from_utf8_lossy(&data).into_owned();
-                    let n = match log.lock() {
-                        Ok(mut seen) => {
-                            seen.push(request.clone());
-                            seen.len() - 1
-                        }
-                        Err(_) => return,
-                    };
-                    let _ = socket
-                        .write_all(answer(n, &base, &request).as_bytes())
-                        .await;
-                });
-            }
-        });
-        Ok((url, seen))
-    }
+    use crate::test_support::{Seen, app, json, reply};
 
     fn cookies() -> Vec<Cookie> {
         vec![Cookie {
@@ -441,7 +531,7 @@ mod tests {
 
     async fn whoami(status: &str, body: &str) -> Result<Whoami> {
         let (client, _) = always(json(status, "", body)).await;
-        client.whoami(&cookies()).await
+        client.whoami(Auth::Cookies(&cookies())).await
     }
 
     fn count(seen: &Seen) -> usize {
@@ -457,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn every_request_sends_a_user_agent_and_accept() {
         let (client, seen) = always(json("200 OK", "", r#"{"name":"Sam"}"#)).await;
-        client.whoami(&cookies()).await.expect("ok");
+        client.whoami(Auth::Cookies(&cookies())).await.expect("ok");
         let request = seen.lock().expect("lock")[0].to_ascii_lowercase();
         let agent = format!("user-agent: __name__/{}", env!("CARGO_PKG_VERSION"));
         assert!(request.contains(&agent), "{request}");
@@ -473,7 +563,10 @@ mod tests {
     async fn get_html_returns_the_body_and_asks_for_html() {
         let page = "<table id=\"t\"><tr><td>1</td></tr></table>";
         let (client, seen) = always(html("200 OK", page)).await;
-        let body = client.get_html("/page/", &cookies()).await.expect("ok");
+        let body = client
+            .get_html("/page/", Auth::Cookies(&cookies()))
+            .await
+            .expect("ok");
         assert_eq!(body, page);
         let request = seen.lock().expect("lock")[0].to_ascii_lowercase();
         assert!(request.contains("accept: text/html"), "{request}");
@@ -485,10 +578,16 @@ mod tests {
     #[tokio::test]
     async fn get_html_maps_403_to_refused_and_a_redirect_to_expired() {
         let (client, _) = always(html("403 Forbidden", "<title>No</title>")).await;
-        let err = client.get_html("/p", &cookies()).await.expect_err("403");
+        let err = client
+            .get_html("/p", Auth::Cookies(&cookies()))
+            .await
+            .expect_err("403");
         assert_eq!(err.class(), "refused");
         let (client, _) = always(reply("302 Found", "location: /login\r\n", "")).await;
-        let err = client.get_html("/p", &cookies()).await.expect_err("302");
+        let err = client
+            .get_html("/p", Auth::Cookies(&cookies()))
+            .await
+            .expect_err("302");
         assert_eq!(err.class(), "session_expired");
     }
 
@@ -496,7 +595,10 @@ mod tests {
     async fn get_html_refuses_a_page_over_the_size_cap() {
         let big = "a".repeat(HTML_LIMIT + 1);
         let (client, _) = always(html("200 OK", &big)).await;
-        let err = client.get_html("/p", &cookies()).await.expect_err("big");
+        let err = client
+            .get_html("/p", Auth::Cookies(&cookies()))
+            .await
+            .expect_err("big");
         assert_eq!(err.class(), "http");
     }
 
@@ -522,7 +624,10 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_to_sign_in_is_an_expired_session() {
         let (client, _) = always(reply("302 Found", "location: /login\r\n", "")).await;
-        let err = client.whoami(&cookies()).await.expect_err("redirect");
+        let err = client
+            .whoami(Auth::Cookies(&cookies()))
+            .await
+            .expect_err("redirect");
         assert_eq!(err.class(), "session_expired");
     }
 
@@ -536,7 +641,10 @@ mod tests {
             page,
         ))
         .await;
-        let err = client.whoami(&cookies()).await.expect_err("refused");
+        let err = client
+            .whoami(Auth::Cookies(&cookies()))
+            .await
+            .expect_err("refused");
         assert_eq!(err.class(), "refused");
         let shown = format!("{err} {}", err.next("t"));
         for fact in [
@@ -570,9 +678,104 @@ mod tests {
     #[tokio::test]
     async fn no_cookie_for_the_app_means_signed_out() {
         let (client, seen) = always(json("200 OK", "", "{}")).await;
-        let err = client.whoami(&[]).await.expect_err("no cookies");
+        let err = client
+            .whoami(Auth::Cookies(&[]))
+            .await
+            .expect_err("no cookies");
         assert_eq!(err.class(), "session_expired");
         assert_eq!(count(&seen), 0, "nothing is sent without a session");
+    }
+
+    /// A token app's API: answers `/api/me` for the right bearer token and
+    /// gateway key, and serves the settings JSON the key comes from.
+    async fn token_app() -> (Client, Seen) {
+        let (url, seen) = app(|_, _, request| {
+            let request = request.to_ascii_lowercase();
+            if request.starts_with("get /settings.json") {
+                json("200 OK", "", r#"{"api":{"gatewayKey":"gw-secret"}}"#)
+            } else if request.contains("authorization: bearer tok-secret")
+                && request.contains("x-gateway-key: gw-secret")
+            {
+                json("200 OK", "", r#"{"name":"Sam"}"#)
+            } else {
+                json(
+                    "403 Forbidden",
+                    "",
+                    r#"{"error":"denied","detail":"tok-secret gw-secret"}"#,
+                )
+            }
+        })
+        .await
+        .expect("the test app starts");
+        let key = SettingHeader {
+            header: "x-gateway-key",
+            url: format!("{url}/settings.json"),
+            path: "api.gatewayKey",
+        };
+        (
+            Client::new(&url).expect("client").with_setting_header(key),
+            seen,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_bearer_request_sends_the_token_and_the_settings_header_not_cookies() {
+        let (client, seen) = token_app().await;
+        let who = client.whoami(Auth::Bearer("tok-secret")).await.expect("ok");
+        assert_eq!(who.name, "Sam");
+        client
+            .whoami(Auth::Bearer("tok-secret"))
+            .await
+            .expect("again");
+        let seen = seen.lock().expect("lock");
+        let settings = seen
+            .iter()
+            .filter(|r| r.starts_with("GET /settings.json"))
+            .count();
+        assert_eq!(settings, 1, "the settings are read once");
+        let api = seen
+            .iter()
+            .find(|r| r.starts_with("GET /api/me"))
+            .expect("a read");
+        assert!(!api.to_ascii_lowercase().contains("cookie:"), "{api}");
+        assert!(
+            !settings_request_has_token(&seen),
+            "the settings read sends no token"
+        );
+    }
+
+    fn settings_request_has_token(seen: &[String]) -> bool {
+        seen.iter()
+            .filter(|r| r.starts_with("GET /settings.json"))
+            .any(|r| r.to_ascii_lowercase().contains("authorization"))
+    }
+
+    #[tokio::test]
+    async fn a_bearer_failure_shows_no_token_or_key() {
+        let (client, _) = token_app().await;
+        let err = client
+            .whoami(Auth::Bearer("wrong"))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.class(), "refused");
+        let shown = format!("{err} {err:?} {}", err.next("t"));
+        assert!(
+            !shown.contains("wrong") && !shown.contains("gw-secret"),
+            "{shown}"
+        );
+        assert!(!format!("{:?}", Auth::Bearer("tok-secret")).contains("tok-secret"));
+        let err = client.whoami(Auth::Bearer("")).await.expect_err("no token");
+        assert_eq!(err.class(), "session_expired");
+    }
+
+    #[tokio::test]
+    async fn a_401_with_a_token_is_an_expired_session() {
+        let (client, _) = always(json("401 Unauthorized", "", "{}")).await;
+        let err = client
+            .whoami(Auth::Bearer("tok-secret"))
+            .await
+            .expect_err("401");
+        assert_eq!(err.class(), "session_expired");
     }
 
     #[tokio::test]
@@ -588,7 +791,7 @@ mod tests {
         .expect("the test app starts");
         let who = Client::new(&url)
             .expect("client")
-            .whoami(&cookies())
+            .whoami(Auth::Cookies(&cookies()))
             .await
             .expect("the retry works");
         assert_eq!(who.name, "Sam");
@@ -598,7 +801,10 @@ mod tests {
     #[tokio::test]
     async fn a_busy_app_is_tried_three_times_then_an_http_error() {
         let (client, seen) = always(json("503 Unavailable", "retry-after: 0\r\n", "{}")).await;
-        let err = client.whoami(&cookies()).await.expect_err("busy");
+        let err = client
+            .whoami(Auth::Cookies(&cookies()))
+            .await
+            .expect_err("busy");
         assert_eq!(err.class(), "http");
         assert!(err.to_string().contains("busy"), "{err}");
         assert_eq!(count(&seen), 3);
@@ -632,7 +838,7 @@ mod tests {
     async fn two_pages_are_followed() {
         let (client, seen) = paged(2, next_to).await;
         let items: Vec<u32> = client
-            .get_list("/api/items", &cookies())
+            .get_list("/api/items", Auth::Cookies(&cookies()))
             .await
             .expect("both pages");
         assert_eq!(items, [1, 2]);
@@ -646,7 +852,7 @@ mod tests {
         })
         .await;
         let items: Vec<u32> = client
-            .get_list("/api/items", &cookies())
+            .get_list("/api/items", Auth::Cookies(&cookies()))
             .await
             .expect("the first page");
         assert_eq!(items, [1]);
@@ -657,7 +863,7 @@ mod tests {
     async fn a_list_longer_than_the_page_cap_is_an_error() {
         let (client, seen) = paged(MAX_PAGES + 1, next_to).await;
         let err = client
-            .get_list::<u32>("/api/items", &cookies())
+            .get_list::<u32>("/api/items", Auth::Cookies(&cookies()))
             .await
             .expect_err("too long");
         assert_eq!(err.class(), "http");
@@ -669,7 +875,7 @@ mod tests {
     async fn a_list_of_exactly_the_cap_is_complete() {
         let (client, _) = paged(MAX_PAGES, next_to).await;
         let items: Vec<u32> = client
-            .get_list("/api/items", &cookies())
+            .get_list("/api/items", Auth::Cookies(&cookies()))
             .await
             .expect("all pages");
         assert_eq!(items.len(), MAX_PAGES);

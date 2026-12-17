@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use app_api::{Client, GUIDE, Session, TOOL, Whoami, base_url};
+use app_api::{Client, GUIDE, Session, TOOL, Whoami, base_url, load_session};
 use rmcp::handler::server::tool::schema_for_output;
 use rmcp::model::{CallToolResult, ServerConfig};
 use rmcp::{ServiceExt, tool, tool_handler, tool_router};
@@ -134,8 +134,8 @@ impl Server {
     async fn whoami(&self) -> CallToolResult {
         let _one_at_a_time = self.session_calls.lock().await;
         let result = async {
-            let session: Session = self.store.load()?;
-            self.client.whoami(&session.cookies).await
+            let session = load_session(&self.store, &self.client).await?;
+            self.client.whoami(session.auth()).await
         }
         .await;
         match result {
