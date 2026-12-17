@@ -89,7 +89,7 @@ impl Server {
 
     /// Whether a newer build exists.
     #[tool(
-        description = "Check whether a newer __name__ build exists (the installed build against origin/main, with the list of changes) and return the steps to update it. It only checks, with a fetch in the tool's own source clone; it never installs. Call when the user asks to update, or a tool seems missing.",
+        description = "Return the steps to update __name__, and say whether a newer build exists if that can be checked (the tool has no remote, so usually it cannot). It never installs. Call when the user asks to update, or a tool seems missing.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

@@ -8,7 +8,7 @@
 - `auth_status`: who is signed in, and when the sign-in runs out. Call it first in a long job.
 - `whoami`: the name __App__ shows for the signed-in user.
 <!-- FILL: one bullet per tool you add, with its arguments and what it returns. -->
-- `update`: whether a newer __name__ exists (`status.up_to_date`, `status.behind_by`, `status.changes`, `status.steps` to update, or a `reason` if it could not be checked). It only checks (a `git fetch` in the tool's own source clone); it never installs. When the user asks to update, tell them to run `__name__ update --apply` in a terminal, then reconnect this server.
+- `update`: the steps to update. The tool has no remote, so it cannot tell whether a newer build exists (`status.reason` says so) and `update --apply` does not work. When the user asks to update, give them `status.steps` (copy the new folder over the old one, run `make install` there), then reconnect this server.
 - `usage`: returns this guide.
 
 ## Untrusted text

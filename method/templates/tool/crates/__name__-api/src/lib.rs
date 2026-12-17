@@ -24,10 +24,9 @@ pub const DEFAULT_URL: &str = "__url__";
 /// The guide, for `usage`, the server's instructions and the CLI's help.
 pub const GUIDE: &str = include_str!("../guide.md");
 /// What `UPDATE.md` says, built in as the steps `update` shows.
-// FILL: with no remote, `update --apply` cannot work: write the no-remote
-// steps from UPDATE.md here instead (method/handover.md, "No repository yet").
-pub const UPDATE_STEPS: &str =
-    "1. Run `__name__ update --apply` in a terminal.\n2. Reconnect the MCP server in your agent.";
+// The tool has no remote, so `update --apply` cannot work: these are the
+// steps from UPDATE.md. With a remote, see method/handover.md.
+pub const UPDATE_STEPS: &str = "1. Copy the new version of the folder over the folder the tool was built from, which stays on branch `main`.\n2. Run `make install` there.\n3. Reconnect the MCP server in your agent.";
 
 /// Every MCP tool the server offers. All of them only read. `mcp install`
 /// prints this list, and the server's own tests check that it serves exactly

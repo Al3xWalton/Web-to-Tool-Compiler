@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -21,6 +22,9 @@ const PLACEHOLDERS: [&str; 6] = [
     "__year__",
 ];
 
+/// Makes every `TempDir` name differ, even when tests run in parallel.
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
 /// A temporary folder, removed when dropped.
 struct TempDir(PathBuf);
 
@@ -29,7 +33,9 @@ impl TempDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("w2t-template-{}-{nanos}", std::process::id()));
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("w2t-template-{}-{nanos}-{n}", std::process::id()));
         std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
