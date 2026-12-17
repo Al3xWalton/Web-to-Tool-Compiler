@@ -25,7 +25,7 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
    - No value may contain `"`, `\` or `|`.
 
    It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Check `git config user.name` and `user.email` are the user's; if `user.email` is not, ask them for it and set it in the tool's repository only (`git config user.email`, no `--global`). Evidence goes in `<tool>/evidence/`, which the template's `.gitignore` covers.
-2. **Index the app with w2t-index.** The user signs in and browses; [investigate.md](investigate.md).
+2. **Index the app with w2t-index.** The user only signs in; the indexer explores by itself; [investigate.md](investigate.md).
 3. **Read the index.** Reads, who-am-I, selector, origins; [investigate.md](investigate.md).
 4. **Choose the operations.** [operations.md](operations.md).
 5. **Build the tool.** [build.md](build.md). Right after the first successful build, commit `Cargo.lock` as `build(lock): …`, so every later commit builds.
