@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.1.0 (not yet released)
+## 0.1.0 (2026-12-17)
 
 w2t, the Web-to-Tool Compiler, is a method a coding agent follows to build a
 command-line tool and MCP server for one website you sign in to, plus the
-kit and indexer it uses. Nothing is released yet; this is what exists.
+kit and indexer it uses. The first public release.
 
 - **The kit, `w2t-kit`:** sign-in in the tool's own Chrome window, the session
   in the macOS Keychain or the Secret Service, MCP helpers, and the family
