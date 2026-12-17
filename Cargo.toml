@@ -78,13 +78,16 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"], op
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "macros"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-std", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-std", "sync", "time", "net", "io-util"] }
 
 # The example tool and the end-to-end test use the runtime modules, so they are
 # skipped under `--no-default-features`.
 [[example]]
 name = "demo"
 required-features = ["runtime"]
+# The client in examples/demo_shared/api.rs is shared with demo-mcp; its unit
+# tests run once, here.
+test = true
 
 [[example]]
 name = "demo-mcp"
