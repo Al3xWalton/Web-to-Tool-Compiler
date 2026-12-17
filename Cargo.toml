@@ -29,6 +29,12 @@ chromiumoxide = { version = "0.9", default-features = false }
 futures = "0.3"
 tokio = { version = "1", features = ["rt", "time"] }
 
+# The MCP helpers (src/mcp.rs). rmcp: only what a stdio server needs, as in the
+# founder's CLIs. schemars is the version rmcp 3.15 uses, so output schemas
+# and `Json<T>` agree.
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "macros"] }
+schemars = "1.2"
+
 # keyring falls back to a mock in-memory store on any platform without a
 # feature, so each real store is enabled only on its own platform, and
 # src/session.rs refuses (NoKeyStore) everywhere else.
