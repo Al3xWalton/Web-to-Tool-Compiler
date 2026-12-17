@@ -38,6 +38,8 @@ const SHAPE_CAP: usize = 600;
 const MAX_ENDPOINTS: usize = 5000;
 /// Most kept query values per key.
 const MAX_QUERY_VALUES: usize = 10;
+/// Request header names kept per endpoint; the rest are counted.
+const MAX_HEADER_NAMES: usize = 20;
 /// Most selector candidates kept.
 const MAX_SELECTORS: usize = 10;
 /// Most distinct page patterns kept; more are counted in `dropped_pages`.
@@ -61,8 +63,9 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 8] = [
+pub const LIMITS: [&str; 9] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
+    "Request header names are recorded, never their values.",
     "Only what was visited: an endpoint that was not requested is not listed.",
     "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
     "Exploration follows links only; anything behind a button or form is missed unless the user clicks it with --keep-open.",
@@ -105,6 +108,13 @@ pub struct Endpoint {
     /// The merged layout of its JSON responses, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
+    /// Names (never values) of the request headers the app's own requests
+    /// sent, sorted, at most 20; browser-standard ones are left out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<String>,
+    /// How many times a header name beyond the cap was seen (not distinct names).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub request_headers_more: u64,
     /// The page pattern open when it was first seen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_page: Option<String>,
@@ -223,6 +233,8 @@ struct EndpointAcc {
     resource_types: BTreeSet<String>,
     content_types: BTreeSet<String>,
     shape: Option<Shape>,
+    headers: BTreeSet<String>,
+    headers_more: u64,
     first_page: Option<String>,
 }
 
@@ -392,6 +404,8 @@ impl IndexBuilder {
                 resource_types: BTreeSet::new(),
                 content_types: BTreeSet::new(),
                 shape: None,
+                headers: BTreeSet::new(),
+                headers_more: 0,
                 first_page,
             }
         });
@@ -420,6 +434,37 @@ impl IndexBuilder {
                 None => new,
                 Some(old) => shape::merge(&old, &new),
             });
+        }
+    }
+
+    /// The header names of a request already given to [`IndexBuilder::request`].
+    /// `names` come from [`record::header_names`]; each is checked again here
+    /// ([`header_name_ok`]). A request to an unknown endpoint is ignored.
+    pub fn request_headers(&mut self, method: &str, url: &str, names: &[String]) {
+        let Some(parsed) = pattern::parse(url) else {
+            return;
+        };
+        let Some(method) = clean_method(method) else {
+            return;
+        };
+        let mut keys: Vec<String> = parsed.query.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        let Some(acc) = self
+            .endpoints
+            .get_mut(&(method, parsed.origin, parsed.path, keys))
+        else {
+            return;
+        };
+        for name in names.iter().filter(|n| header_name_ok(n)) {
+            if acc.headers.contains(name) {
+                continue;
+            }
+            if acc.headers.len() < MAX_HEADER_NAMES {
+                acc.headers.insert(name.clone());
+            } else {
+                acc.headers_more += 1;
+            }
         }
     }
 
@@ -484,6 +529,8 @@ impl IndexBuilder {
                 resource_types: acc.resource_types.into_iter().collect(),
                 content_types: acc.content_types.into_iter().collect(),
                 shape: acc.shape,
+                request_headers: acc.headers.into_iter().collect(),
+                request_headers_more: acc.headers_more,
                 first_page: acc.first_page,
             });
         }
@@ -602,6 +649,25 @@ impl IndexBuilder {
 }
 
 /// Upper-case letters only, at most 10 of them.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A header name that can be written down: lower case, `^[a-z0-9][a-z0-9-]{0,39}$`.
+fn header_name_ok(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=40).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Names the tool may need to send itself: `authorization`, and anything with
+/// `csrf`, `xsrf` or `token` in it.
+fn token_like(n: &str) -> bool {
+    n == "authorization" || ["csrf", "xsrf", "token"].iter().any(|w| n.contains(w))
+}
+
 fn clean_method(m: &str) -> Option<String> {
     (!m.is_empty() && m.len() <= 10 && m.bytes().all(|b| b.is_ascii_alphabetic()))
         .then(|| m.to_ascii_uppercase())
@@ -774,7 +840,7 @@ impl Index {
         for e in self
             .endpoints
             .iter()
-            .filter(|e| e.shape.is_some() || !e.query.is_empty())
+            .filter(|e| e.shape.is_some() || !e.query.is_empty() || !e.request_headers.is_empty())
         {
             md.push_str(&format!(
                 "\n### {} `{}`\n\n",
@@ -794,6 +860,25 @@ impl Index {
             }
             if let Some(shape) = &e.shape {
                 md.push_str(&format!("`{}`\n", shape.compact(SHAPE_CAP)));
+            }
+            if !e.request_headers.is_empty() {
+                let list: Vec<String> = e
+                    .request_headers
+                    .iter()
+                    .map(|h| {
+                        if token_like(h) {
+                            format!("`{h}` (the app's scripts send this; the tool may need it)")
+                        } else {
+                            format!("`{h}`")
+                        }
+                    })
+                    .collect();
+                let more = if e.request_headers_more > 0 {
+                    format!(" (and {} more sightings)", e.request_headers_more)
+                } else {
+                    String::new()
+                };
+                md.push_str(&format!("\nRequest headers: {}{more}\n", list.join(", ")));
             }
         }
 

@@ -60,7 +60,7 @@ fn notes() -> Vec<Value> {
 const NOTES_PAGE: &str = r##"<h1>Notes</h1><main id="notes">Loading...</main><div id="note"></div><nav id="links"><a href="/settings">Settings</a> <a href="/logout">Log out</a> <a href="/files/1/download">Download</a> <a href="/files/2/report" download>Report</a> <a href="#top">Top</a></nav><script>
 const list = document.getElementById('notes');
 const shown = document.getElementById('note');
-fetch('/api/notes').then(r => r.json()).then(notes => {
+fetch('/api/notes', {headers: {'X-Demo-Token': 'zq-secret-header-123'}}).then(r => r.json()).then(notes => {
   list.textContent = '';
   for (const n of notes) {
     const item = document.createElement('div');
@@ -404,7 +404,7 @@ mod tests {
         };
         let page = route(&req(Some(format!("{COOKIE_NAME}={sid}"))), &state).body;
         assert!(page.contains("id=\"notes\""));
-        assert!(page.contains("fetch('/api/notes')"));
+        assert!(page.contains("fetch('/api/notes', {headers: {'X-Demo-Token'"));
         assert!(page.contains("textContent"));
         assert!(!page.contains("innerHTML"));
         assert!(page.contains("href=\"/logout\""));

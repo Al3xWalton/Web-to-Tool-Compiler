@@ -42,10 +42,12 @@ Read `evidence/index.md`, and `index.json` for detail. `index.md` has:
 - the app origins and the pages visited (with counts, sign-in pages marked);
 - an endpoints table: method, URL pattern (ids are `{id}`, query values are types), count, statuses and type;
 - shapes: each JSON endpoint's layout, such as `{id: number, name: string}`, and its query keys;
+- under a shape, the request header names the app's scripts sent (never values);
 - who-am-I candidates, selector candidates and other origins.
 
 Take from it:
 - **The reads.** For each candidate read, find the `{id}` pattern the exploring (or the user's clicks) produced with a count of 3 or more: A and B teach the read, C checks it ([operations.md](operations.md)). Record the pattern, count and layout as the row's evidence.
+- **Request headers.** Headers listed for a read show what the app's scripts send. A token-like one such as `x-csrf-token` or `authorization` means the tool may need the same: read where it comes from (a cookie, a page value) before building.
 - **The who-am-I read.** The first who-am-I candidate whose layout holds the account's name or id. None listed means the app has none: say so in the table ([build.md](build.md)).
 - **The signed-in selector.** The plainest candidate: an id first (`#…`), then a tag with an attribute, then a bare tag. A candidate is on most signed-in pages (80% or more) and on no sign-in page; prefer the highest share, then the plainest. The user's first `auth login` proves it ([test.md](test.md)). With no candidates, run again with `--keep-open`.
 - **`cookie_urls`.** The app's origin, plus any other origin the reads use ([build.md](build.md)).

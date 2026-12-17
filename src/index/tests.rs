@@ -881,3 +881,57 @@ fn a_username_as_a_path_word_may_stay_and_the_limits_say_so() {
     let idx = b.finish();
     assert!(idx.endpoints.iter().all(|e| e.path == "/u/{token}/inbox"));
 }
+
+#[test]
+fn request_header_names_are_kept_capped_and_never_their_values() {
+    let secret = "zq-secret-header-123";
+    let mut b = builder();
+    let url = format!("{APP}/api/notes");
+    get(&mut b, &url, None);
+    let mut map = serde_json::Map::new();
+    for name in [
+        "X-Demo-Token",
+        "Authorization",
+        "Accept",
+        "User-Agent",
+        "Cookie",
+        "bad name",
+    ] {
+        map.insert(name.to_owned(), json!(secret));
+    }
+    let names = record::header_names(&Value::Object(map));
+    b.request_headers("get", &url, &names);
+    // Invalid names are dropped by the builder too, whatever the caller sends.
+    b.request_headers("GET", &url, &["Bad_Name".to_owned(), "x-ok".to_owned()]);
+    // A request that was never recorded adds nothing.
+    b.request_headers("GET", &format!("{APP}/api/other"), &names);
+    let idx = b.finish();
+    assert_eq!(idx.endpoints.len(), 1);
+    assert_eq!(
+        idx.endpoints[0].request_headers,
+        vec!["accept", "authorization", "x-demo-token", "x-ok"]
+    );
+    let json = serde_json::to_string(&idx).expect("json");
+    let md = idx.to_markdown();
+    assert!(json.contains("\"request_headers\""), "{json}");
+    assert!(md.contains("Request headers: `accept`, `authorization` (the app's scripts send this; the tool may need it), `x-demo-token` (the app's scripts send this; the tool may need it), `x-ok`"), "{md}");
+    assert!(md.contains("Request header names are recorded, never their values."));
+    for text in [&json, &md] {
+        assert!(!text.contains(secret));
+        assert!(!text.contains("user-agent") && !text.contains("cookie"));
+    }
+}
+
+#[test]
+fn request_header_names_stop_at_twenty_and_count_the_rest() {
+    let mut b = builder();
+    let url = format!("{APP}/api/notes");
+    get(&mut b, &url, None);
+    let names: Vec<String> = (0..25).map(|i| format!("x-h{i:02}")).collect();
+    b.request_headers("GET", &url, &names);
+    b.request_headers("GET", &url, &names);
+    let idx = b.finish();
+    assert_eq!(idx.endpoints[0].request_headers.len(), 20);
+    assert_eq!(idx.endpoints[0].request_headers_more, 10);
+    assert!(idx.to_markdown().contains("(and 10 more sightings)"));
+}

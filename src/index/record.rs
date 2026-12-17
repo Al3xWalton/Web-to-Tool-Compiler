@@ -5,7 +5,8 @@
 //! CDP session keeps its events across navigations, so full page loads are
 //! seen as well as the requests a page makes while it loads: its `fetch` and
 //! `XHR` calls. For each request on an app origin it reads the method, URL,
-//! resource type, status and MIME type; for a JSON body it asks Chrome for
+//! resource type, status and MIME type, and the names (never values) of its
+//! request headers, minus browser-standard ones (see [`header_names`]); for a JSON body it asks Chrome for
 //! the body once the request has finished, parses it, hands it to the builder
 //! (which reduces it to a layout at once) and drops it.
 //!
@@ -54,6 +55,27 @@ const MAX_PENDING: usize = 5000;
 /// How many of the oldest waiting requests are forgotten at once when the
 /// limit is reached.
 const EVICT: usize = 500;
+
+/// Request headers every browser sends; they say nothing about the app, so
+/// their names are not recorded. Any name starting `sec-` is dropped too (see
+/// [`header_names`]). `accept`, `content-type`, `authorization` and custom
+/// names are kept.
+pub const STANDARD_HEADERS: [&str; 14] = [
+    "user-agent",
+    "accept-encoding",
+    "accept-language",
+    "referer",
+    "origin",
+    "host",
+    "connection",
+    "content-length",
+    "cookie",
+    "dnt",
+    "priority",
+    "cache-control",
+    "pragma",
+    "upgrade-insecure-requests",
+];
 
 /// The script that finds landmarks. It reads DOM structure only: which
 /// landmark tags and roles exist, and the `id` of each landmark element. It
@@ -137,6 +159,8 @@ struct Pending {
     resource_type: String,
     status: Option<u16>,
     mime: Option<String>,
+    /// Request header names only; see [`header_names`].
+    header_names: Vec<String>,
     /// The encoded length from a `loadingFinished` that arrived before the
     /// response did.
     finished_early: Option<f64>,
@@ -428,6 +452,7 @@ fn on_will(
                     resource_type,
                     status: u16::try_from(redirect.status).ok(),
                     mime: Some(redirect.mime_type.clone()),
+                    header_names: Vec::new(),
                     finished_early: None,
                     received: 0,
                     seq: 0,
@@ -455,6 +480,7 @@ fn on_will(
                 .to_owned(),
             status: None,
             mime: None,
+            header_names: header_names(ev.request.headers.inner()),
             finished_early: None,
             received: 0,
             seq: *seq,
@@ -546,6 +572,29 @@ fn emit(shared: &Shared, p: Pending, json: Option<&serde_json::Value>) {
         p.mime.as_deref().filter(|m| !m.is_empty()),
         json,
     );
+    shared
+        .builder()
+        .request_headers(&p.method, &p.url, &p.header_names);
+}
+
+/// The names of a request's headers worth recording, from the `Headers`
+/// object of `requestWillBeSent`: lower-cased, matching
+/// `^[a-z0-9][a-z0-9-]{0,39}$`, without [`STANDARD_HEADERS`] or `sec-*`,
+/// sorted and deduplicated. Only the object's keys are iterated: a value is
+/// never bound, read, logged or printed.
+pub fn header_names(headers: &serde_json::Value) -> Vec<String> {
+    let Some(object) = headers.as_object() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = object
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|n| super::header_name_ok(n))
+        .filter(|n| !n.starts_with("sec-") && !STANDARD_HEADERS.contains(&n.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// `application/json` or `.../x+json`.
@@ -702,6 +751,37 @@ mod tests {
     fn network_is_enabled_without_request_bodies() {
         let json = serde_json::to_string(&network_enable()).unwrap();
         assert_eq!(json, r#"{"maxPostDataSize":0}"#);
+    }
+
+    #[test]
+    fn header_names_keep_app_headers_and_drop_standard_ones() {
+        let headers = serde_json::json!({
+            "X-Demo-Token": "zq-secret-header-123",
+            "Authorization": "Bearer zq-secret-header-123",
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "x-requested-with": "XMLHttpRequest",
+            "User-Agent": "u", "Accept-Encoding": "gzip", "Accept-Language": "en",
+            "Referer": "r", "Origin": "o", "Host": "h", "Connection": "c",
+            "Content-Length": "1", "Cookie": "sid=zq-secret-header-123", "DNT": "1",
+            "Priority": "u=1", "Cache-Control": "no-cache", "Pragma": "no-cache",
+            "Upgrade-Insecure-Requests": "1", "Sec-Fetch-Mode": "cors",
+            "sec-ch-ua": "x",
+            "bad name": "v", "a_b": "v", "-lead": "v", "": "v",
+            "x-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "v",
+        });
+        assert_eq!(
+            header_names(&headers),
+            vec![
+                "accept",
+                "authorization",
+                "content-type",
+                "x-demo-token",
+                "x-requested-with"
+            ]
+        );
+        assert!(header_names(&serde_json::json!("x")).is_empty());
+        assert_eq!(STANDARD_HEADERS.len(), 14);
     }
 
     #[test]

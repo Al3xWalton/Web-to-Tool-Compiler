@@ -99,6 +99,11 @@ fn assert_index(index: &Index, base: &str) {
         shape.contains("array") && shape.contains("title"),
         "an array of objects: {shape}"
     );
+    assert!(
+        list.request_headers.contains(&"x-demo-token".to_owned()),
+        "request headers: {:?}",
+        list.request_headers
+    );
     let one = get("/api/notes/{id}").expect("GET /api/notes/{id}");
     assert!(one.count >= 2, "two notes were clicked: {}", one.count);
     assert!(
@@ -139,6 +144,7 @@ fn assert_no_values(dir: &Path) {
             "Build a tool for every app",
             "demo_sid",
             "sid-",
+            "zq-secret-header-123",
         ] {
             assert!(!text.contains(value), "{file} holds {value:?}");
         }
@@ -362,6 +368,12 @@ fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResul
     };
     let list = endpoint("/api/notes").expect("GET /api/notes was found by exploring");
     assert!(list["count"].as_u64() >= Some(1), "{list}");
+    assert!(
+        list["request_headers"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|n| n == "x-demo-token")),
+        "{list}"
+    );
     let one = endpoint("/api/notes/{id}").expect("GET /api/notes/{id} was found by exploring");
     assert!(one["count"].as_u64() >= Some(3), "one note per link: {one}");
     let md = std::fs::read_to_string(out.join("index.md"))?;
