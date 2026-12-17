@@ -13,14 +13,14 @@ use w2t_kit::error::Error;
 use w2t_kit::index::crawl::{DEFAULT_MAX_PAGES, MAX_PAGES_CAP};
 use w2t_kit::index::{self, Options};
 
-/// What the user is told once Chrome is open.
-const GUIDE: &str = "Chrome is open. Sign in, then leave the window alone: w2t-index explores \
+/// What the user is told once Chrome is open (the flow already said so).
+const GUIDE: &str = "Sign in, then leave the window alone: w2t-index explores \
 the app by itself and says when it has finished. Opening a page counts as viewing it: \
 the app may mark items read or log the visit. \
 While Chrome is open, other programs on this computer can reach it; close it when done.";
 
 /// What the user is told with `--no-crawl`.
-const GUIDE_MANUAL: &str = "Chrome is open. Sign in, then visit the pages the tool should read; \
+const GUIDE_MANUAL: &str = "Sign in, then visit the pages the tool should read; \
 open an item or two of each kind. Close the Chrome window when you're done. \
 While Chrome is open, other programs on this computer can reach it; close it when done.";
 

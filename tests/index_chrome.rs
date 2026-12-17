@@ -397,9 +397,10 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     assert_eq!(summary.stopped, Stop::Crawled);
     let crawl = summary.crawl.clone().expect("a crawl summary");
     assert_eq!(crawl.stopped_because, CrawlEnd::QueueEmpty, "{crawl:?}");
-    // /notes, and one page per note.
-    assert_eq!(crawl.pages_visited, 4, "{crawl:?}");
-    assert_eq!(crawl.kinds, 2, "{crawl:?}");
+    // /notes, /settings (a password field does not end the exploring), and
+    // one page per note.
+    assert_eq!(crawl.pages_visited, 5, "{crawl:?}");
+    assert_eq!(crawl.kinds, 3, "{crawl:?}");
     assert!(crawl.skipped_unsafe >= 4, "{crawl:?}");
 
     // The messages say what happens and never show a link.
@@ -422,7 +423,7 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
     assert_eq!(json["crawl"]["stopped_because"], "queue_empty");
-    assert_eq!(json["crawl"]["pages_visited"], 4);
+    assert_eq!(json["crawl"]["pages_visited"], 5);
 
     app.stop();
     std::fs::remove_dir_all(&dir)?;

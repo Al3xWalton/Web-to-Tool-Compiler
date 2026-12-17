@@ -107,7 +107,9 @@ pub const LINK_SCRIPT: &str = r#"(function () {
   return JSON.stringify(out);
 })()"#;
 
-/// Counts the password fields of the page and returns only the number.
+/// Counts the password fields of the page and returns only the number. Used
+/// only to notice the sign-in: a signed-in page can hold a password field
+/// (a change-password form), so it never ends the exploring.
 pub const PASSWORD_SCRIPT: &str = "document.querySelectorAll('input[type=password]').length";
 
 /// Why exploring stopped.
@@ -118,7 +120,8 @@ pub enum CrawlEnd {
     QueueEmpty,
     /// `--max-pages` was reached.
     MaxPages,
-    /// A page landed on a sign-in page or showed a password field.
+    /// A visited page landed under a sign-in path, or three in a row landed
+    /// outside the app.
     SessionEnded,
     /// The window was closed.
     WindowClosed,
@@ -136,7 +139,7 @@ impl CrawlEnd {
         match self {
             Self::QueueEmpty => "every link worth visiting was visited",
             Self::MaxPages => "the page limit was reached",
-            Self::SessionEnded => "the session seemed to end",
+            Self::SessionEnded => "a page led back to sign-in, so the session seemed to end",
             Self::WindowClosed => "the window was closed",
             Self::TimeUp => "the time ran out",
             Self::Interrupted => "it was interrupted",
@@ -523,7 +526,9 @@ pub async fn run(
             continue;
         }
         off_app = 0;
-        if frontier.is_sign_in(&url) || password_fields(page).await.is_some_and(|n| n > 0) {
+        // Only the final URL says the session ended: a signed-in page may
+        // well hold a password field (a change-password form).
+        if frontier.is_sign_in(&url) {
             break CrawlEnd::SessionEnded;
         }
         pages += 1;
