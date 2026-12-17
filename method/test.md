@@ -9,7 +9,7 @@ Do this after [build.md](build.md). First the tests, which touch no real account
 - **An HTML read's fixture** is a small `.html` file written from the layout (the selectors, header and row labels, cell kinds) with made-up values, never a saved page. Add one with its table missing, and one with a cell that does not parse: both must give `decode`.
 - **Per read, test:** the good answer decodes (use the two learning inputs and the checking input from `evidence/operations.md`); 401 gives `session_expired` and 403 gives `refused`; a 404 gives `input`; a body of the wrong shape gives `decode`; no error text holds a cookie value. The template's tests show each.
 - **Test the untrusted text.** Add a fixture whose text reads like an instruction, as note 2 does in `../tests/support/fake_app.rs`, and check the result is marked `untrusted_text: true`.
-- **A token app also tests** (the template has each; keep them passing, and adapt to the app): a renewal sends the grant and keeps the new tokens; a rotated refresh token is kept, and the old one stays when none comes; `invalid_grant` is `session_expired`; no token or key appears in an error or in `Debug`; `needs_refresh` at 5 minutes; a plain-http token endpoint, or one on any host but `TOKEN_HOST`, is refused before anything is sent; two renewals at once make one grant; a path such as `@evil.com/x` or `//evil.com/x`, and a plain-http base, are refused; a bearer read sends `Authorization` and the settings header, and no cookie; the session is read from captured storage through the app's `TokenLayout`.
+- **A token app also tests** (the template has each; keep them passing, and adapt to the app): a renewal sends the grant and keeps the new tokens; a rotated refresh token is kept, and the old one stays when none comes; `invalid_grant` is `session_expired`; no token or key appears in an error or in `Debug`; `needs_refresh` at 5 minutes; a plain-http token endpoint, or one on any host but `TOKEN_HOST`, is refused before anything is sent; two renewals at once make one grant; a path such as `@evil.com/x` or `//evil.com/x`, and a plain-http base, are refused; a bearer read sends `Authorization` and the settings header, and no cookie, only to the API origin (never the app's); settings are read only from the app's origin; an app URL or API base with a path works; the session is read from captured storage through the app's `TokenLayout`.
 - **Test the sign-in spec** as `login.rs` does: the start URL, the checks and the capture. The real Chrome window is not tested here.
 
 ## 2. Server tests
@@ -43,6 +43,19 @@ This uses the user's real account and Keychain. Ask first, and say what you will
    <name> --json <read> 2>/dev/null | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print({k: len(v) if isinstance(v, list) else type(v).__name__ for k, v in d.items()})'
    ```
    For a failure print only `class` and `reason` (`d.get("class"), d.get("reason")`). Never print a read's output, never redirect stderr into what you read (`2>&1`), and never add debug output that prints a page or a response. Report counts and pass or fail, not the user's data. On a failed read, take the client's one-line reason (status, server, title) before changing code. A read built returning raw JSON ([build.md](build.md)) gets its shape here: call it once, write its types, fixtures and guide text from what came back (invented values only, as in step 1), and only then finish the gate. Then run one with a bad input and check the failure has a `class`, a `reason` and a `next`.
+   - **Value formats, by mask only.** To learn a format (a date style, whether a weekday number starts at 0 or 1) without seeing values, print at most 5 masks of one chosen JSON field: digits become `9`, letters `a`, other characters stay, cut to 40 characters. `2026-12-17T10:30` gives `9999-99-99a99:99`:
+     ```
+     <name> --json <read> 2>/dev/null | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin)
+     def walk(x,k):
+         if isinstance(x,dict):
+             for n,v in x.items(): yield from walk(v,k)
+             if k in x: yield x[k]
+         elif isinstance(x,list):
+             for i in x: yield from walk(i,k)
+     m=lambda v: re.sub(r"[A-Za-z]","a",re.sub(r"[0-9]","9",str(v)))[:40]
+     print(sorted({m(v) for v in walk(d,"<field>")})[:5])'
+     ```
+     It is the sanctioned way to learn a format. Never print a mask for a free-text field (names, titles, messages): a mask of those is still their shape.
    - **Token app, renewal:** a read made more than an hour after sign-in proves the access token was renewed and saved. Do not wait for it unless the user agrees; if the run cannot wait, report renewal as "covered by tests only" and say so.
 5. **Check each result:**
    - an HTML read is confirmed by counts only: rows, columns, and how many cells parsed or failed. Never print the values;

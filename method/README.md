@@ -14,21 +14,21 @@ The worked example is the `demo` tool: `../examples/demo.rs`, `../examples/demo-
 
 ## The steps
 
-1. **Name the app, the tool and its folder,** and say the app's kind (website, desktop app, command-line tool). Agree the name and the folder with the user, then scaffold from w2t's `Codebase/`:
+1. **Name the app, the tool and its folder,** and say the app's kind (website, desktop app, command-line tool). Agree the name and folder with the user. Check the name is free: `command -v <name>` prints nothing and `~/.cargo/bin/<name>` does not exist. If it is taken, ask for another name. Then scaffold from w2t's `Codebase/`:
    ```
-   method/new-tool.sh <target-dir> <name> "<App>" <base-url> ["<owner>"]
+   method/new-tool.sh <target-dir> <name> "<App>" <app-url> ["<owner>"]
    ```
    - `<target-dir>` must not exist, and must not be inside `Codebase/`.
    - `<name>` is the tool's name, which the user chose: `^[a-z][a-z0-9-]*$`.
-   - `"<App>"` is the app's display name. `<base-url>` starts with `https://` (the client refuses plain http, except on `127.0.0.1` for tests).
+   - `"<App>"` is the app's display name. `<app-url>` starts with `https://` and may have a path (`https://app.example.com/Section`); the tool uses its origin for storage and settings (the client refuses plain http, except on `127.0.0.1` for tests).
    - `"<owner>"` is the author. It defaults to `git config user.name`.
    - No value may contain `"`, `\` or `|`.
 
-   It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). Make the first commit now: the whole scaffold as `chore(scaffold): Start <name> from the w2t template`. This one commit may use `git add -A`: it is a new repository, and its `.gitignore` covers `evidence/`, `target/` and `.claude/`. Check `git status --short` first. Name files from then on. The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Check `git config user.email`, and ask the user which address commits should use; it may be a no-reply address. Set it inside the tool's repository only (`git config user.email <address>`, no `--global`). Evidence goes in `<tool>/evidence/`, which the template's `.gitignore` covers.
+   It copies the template, fills in the names and runs `git init -q -b main` (no remote, no commit). Ask the user for the commit name and address (it may be a no-reply address), and set both inside the tool's repository only: `git config user.name "<name>"` and `git config user.email <address>`, no `--global`. Then make the first commit: the whole scaffold as `chore(scaffold): Start <name> from the w2t template`. This one commit may use `git add -A` (a new repository; its `.gitignore` covers `evidence/`, `target/` and `.claude/`). Check `git status --short` first. Name files from then on. The tool's workspace depends on the kit by absolute path (`w2t-kit` in its `Cargo.toml`). Evidence goes in `<tool>/evidence/`.
 2. **Index the app with w2t-index.** The user only signs in; the indexer explores by itself; [investigate.md](investigate.md).
 3. **Read the index.** Reads, who-am-I, selector, origins; [investigate.md](investigate.md).
 4. **Choose the operations.** [operations.md](operations.md).
-5. **Build the tool.** [build.md](build.md). Right after the first successful build, commit `Cargo.lock` alone as `build(lock): …`. It comes after the scaffold commit, because a lock alone does not build.
+5. **Build the tool.** [build.md](build.md). Right after the first successful build, commit `Cargo.lock` alone as `build(lock): …` (after the scaffold commit, because a lock alone does not build).
 6. **Test it, then run it for real.** [test.md](test.md).
 7. **Hand it over.** [handover.md](handover.md).
 
