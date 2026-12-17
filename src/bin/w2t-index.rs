@@ -37,12 +37,17 @@ struct Args {
     /// Another origin that belongs to the app (repeatable).
     #[arg(long = "origin")]
     origins: Vec<String>,
-    /// A path prefix of a sign-in page (repeatable; default /login).
+    /// A path prefix of a sign-in page (repeatable; default /login). Paths with
+    /// a segment such as login, sso, saml, oauth, auth or x_auth count anyway.
     #[arg(long = "sign-in-path")]
     sign_in_paths: Vec<String>,
     /// Stop on its own after this many minutes.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=240))]
     minutes: u64,
+    /// Give up if no signed-in page is seen within this many minutes (default
+    /// 10, at most --minutes).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=240))]
+    sign_in_minutes: Option<u64>,
     /// After exploring, keep the window open so you can click what sits behind
     /// buttons; close the window to finish.
     #[arg(long, conflicts_with = "no_crawl")]
@@ -56,6 +61,17 @@ struct Args {
 }
 
 impl Args {
+    /// `--sign-in-minutes` may not be longer than the whole run.
+    fn check(&self) -> Result<(), String> {
+        match self.sign_in_minutes {
+            Some(n) if n > self.minutes => Err(format!(
+                "--sign-in-minutes ({n}) can't be more than --minutes ({})",
+                self.minutes
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn options(self) -> Options {
         let mut options = Options::new(self.url, self.out);
         options.origins = self.origins;
@@ -63,6 +79,8 @@ impl Args {
             options.sign_in_paths = self.sign_in_paths;
         }
         options.timeout = Duration::from_secs(self.minutes * 60);
+        options.sign_in_wait =
+            Duration::from_secs(self.sign_in_minutes.unwrap_or(10).min(self.minutes) * 60);
         options.crawl = !self.no_crawl;
         options.keep_open = self.keep_open;
         options.max_pages = usize::try_from(self.max_pages).unwrap_or(MAX_PAGES_CAP);
@@ -72,6 +90,10 @@ impl Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if let Err(message) = args.check() {
+        eprintln!("error: {message}");
+        return ExitCode::from(2);
+    }
     let out = args.out.clone();
     let guide = if args.no_crawl { GUIDE_MANUAL } else { GUIDE };
     let options = args.options();
@@ -145,6 +167,7 @@ mod tests {
         assert!(o.origins.is_empty());
         assert_eq!(o.sign_in_paths, vec!["/login"]);
         assert_eq!(o.timeout, Duration::from_secs(30 * 60));
+        assert_eq!(o.sign_in_wait, Duration::from_secs(10 * 60));
         assert!(!o.headless);
         assert!(o.crawl);
         assert!(!o.keep_open);
@@ -210,6 +233,37 @@ mod tests {
         assert_eq!(o.origins, vec!["http://b.example", "http://c.example"]);
         assert_eq!(o.sign_in_paths, vec!["/signin", "/sso"]);
         assert_eq!(o.timeout, Duration::from_secs(300));
+        assert_eq!(
+            o.sign_in_wait,
+            Duration::from_secs(300),
+            "capped by the run"
+        );
+    }
+
+    #[test]
+    fn sign_in_minutes_is_bounded_by_the_run() {
+        let ok = parse(&[
+            "http://a.example/",
+            "--out",
+            "ev",
+            "--sign-in-minutes",
+            "20",
+        ])
+        .unwrap();
+        assert!(ok.check().is_ok());
+        assert_eq!(ok.options().sign_in_wait, Duration::from_secs(1200));
+        let long = parse(&[
+            "http://a.example/",
+            "--out",
+            "ev",
+            "--minutes",
+            "5",
+            "--sign-in-minutes",
+            "6",
+        ])
+        .unwrap();
+        assert!(long.check().is_err());
+        assert!(parse(&["http://a.example/", "--out", "ev", "--sign-in-minutes", "0"]).is_err());
     }
 
     #[test]

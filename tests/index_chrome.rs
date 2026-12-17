@@ -148,6 +148,7 @@ fn assert_no_values(dir: &Path) {
             "zq-secret-cell-123",
             "First note",
             "Second note",
+            "u12345",
         ] {
             assert!(!text.contains(value), "{file} holds {value:?}");
         }
@@ -410,6 +411,19 @@ fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResul
         "{table}"
     );
     assert_eq!(table["rows"], serde_json::json!({"min": 3, "max": 3}));
+    let address = layout["shape"]["addresses"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|a| a["selector"] == "button[data-page-url]")
+        })
+        .ok_or_else(|| format!("no button[data-page-url] address: {layout}"))?;
+    let pattern = address["pattern"].as_str().unwrap_or_default();
+    assert!(
+        pattern.starts_with("/people/{") && pattern.ends_with("}/"),
+        "{address}"
+    );
+    assert_eq!(address["count"], 1, "{address}");
     let list = &layout["shape"]["lists"][0];
     assert_eq!(list["selector"], "ul#recent", "{layout}");
     assert_eq!(list["entries"][0]["link"], "/notes/{id}", "{layout}");
@@ -421,6 +435,13 @@ fn assert_explored(app: &fake_app::FakeApp, out: &Path, base: &str) -> TestResul
         md.contains("row labels: Alpha, Beta Gamma, Overall"),
         "{md}"
     );
+    assert!(
+        md.contains(&format!(
+            "- addresses: `button[data-page-url]` \u{2192} `{pattern}` (1)"
+        )),
+        "{md}"
+    );
+    eprintln!("sample: addresses: button[data-page-url] -> {pattern} (1)");
     assert!(md.contains("- Exploration: "), "{md}");
     assert!(
         md.contains("Exploration follows links and data-* page addresses only"),
@@ -462,10 +483,10 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     let crawl = summary.crawl.clone().expect("a crawl summary");
     assert_eq!(crawl.stopped_because, CrawlEnd::QueueEmpty, "{crawl:?}");
     // /notes, /settings (a password field does not end the exploring),
-    // /overview/ (reached only through a data-page-url button), and one page
-    // per note.
-    assert_eq!(crawl.pages_visited, 6, "{crawl:?}");
-    assert_eq!(crawl.kinds, 4, "{crawl:?}");
+    // /overview/ (reached only through a data-page-url button), /people/<user>
+    // (reached only through a button on /overview/), and one page per note.
+    assert_eq!(crawl.pages_visited, 7, "{crawl:?}");
+    assert_eq!(crawl.kinds, 5, "{crawl:?}");
     assert!(crawl.skipped_unsafe >= 4, "{crawl:?}");
 
     // The messages say what happens and never show a link.
@@ -488,8 +509,46 @@ async fn index_run_explores_by_itself_after_sign_in() -> TestResult {
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("index.json"))?)?;
     assert_eq!(json["crawl"]["stopped_because"], "queue_empty");
-    assert_eq!(json["crawl"]["pages_visited"], 6);
+    assert_eq!(json["crawl"]["pages_visited"], 7);
 
+    app.stop();
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Nobody signs in: after the sign-in wait the run ends by itself, says that
+/// no signed-in page was seen, and leaves nothing behind.
+#[tokio::test]
+#[ignore = "needs Google Chrome; run with --ignored"]
+async fn index_run_gives_up_when_nobody_signs_in() -> TestResult {
+    let app = fake_app::FakeApp::start(0)?;
+    let base = app.url();
+    let dir = temp_dir("nosignin");
+    let out = dir.join("evidence");
+    let mut options = Options::new(format!("{base}/login"), &out);
+    options.headless = true;
+    options.timeout = Duration::from_secs(120);
+    options.sign_in_wait = Duration::from_secs(4);
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
+    let user = async |_: &Browser, _: &Page| {};
+    let summary = tokio::time::timeout(
+        Duration::from_secs(60),
+        index::flow::run_with_user(&options, progress, user),
+    )
+    .await??;
+    let crawl = summary.crawl.clone().expect("a crawl summary");
+    assert_eq!(crawl.stopped_because, CrawlEnd::NoSignIn, "{crawl:?}");
+    assert_eq!(crawl.pages_visited, 0);
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|l| l.starts_with("No signed-in page")),
+        "{:?}",
+        lines.borrow()
+    );
+    assert!(profiles_left().is_empty(), "left: {:?}", profiles_left());
     app.stop();
     std::fs::remove_dir_all(&dir)?;
     Ok(())

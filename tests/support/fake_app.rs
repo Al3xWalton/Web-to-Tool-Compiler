@@ -9,6 +9,7 @@
 //! | `GET /login` | a sign-in page with a form |
 //! | `POST /login` | sets `demo_sid` (HttpOnly, host-only), redirects to `/notes` |
 //! | `GET /notes` | a small single-page app with `#notes` that loads `/api/notes` with `fetch` and shows one note in `#note` on a click, never navigating (or a redirect to `/login` when signed out). It also links to `/notes/<id>` and `/notes/<id>/delete` for each note, and holds the trap links below |
+//! | `GET /people/u12345/` | a signed-in HTML page for one user, reached only through a `data-page-url` button on `/overview/` (or a redirect to `/login`) |
 //! | `GET /overview/` | a signed-in, server-rendered page with `table#overview-table` (a `thead` of `Item` and two week dates, `th` row labels `Alpha`, `Beta Gamma` and `Overall`, one cell `zq-secret-cell-123`) and a `ul#recent` of two links to `/notes/<id>`, reached only through a `data-page-url` button on the notes page (or a redirect to `/login`) |
 //! | `GET /settings` | a signed-in page with a change-password form (a password field); or a redirect to `/login` |
 //! | `POST /settings` | trap: the form is never submitted; only records that it was hit |
@@ -91,6 +92,7 @@ const OVERVIEW_PAGE: &str = "<h1>Overview</h1>\
     <tbody><tr><th>Alpha</th><td>87%</td><td>zq-secret-cell-123</td></tr>\
     <tr><th>Beta Gamma</th><td>12</td><td>9</td></tr>\
     <tr><th>Overall</th><td>4.5</td><td>7</td></tr></tbody></table>\
+    <button data-page-url=\"/people/u12345/\">Profile</button>\
     <ul id=\"recent\"><li><a href=\"/notes/1\">First note</a></li><li><a href=\"/notes/2\">Second note</a></li></ul>";
 
 /// The `/notes/<id>` page: loads one note with `fetch` and shows it.
@@ -332,6 +334,10 @@ fn route(req: &Request, state: &State) -> Response {
         ("GET", "/notes") => redirect("/login", vec![]),
         ("GET", "/overview/") if signed_in => page(OVERVIEW_PAGE),
         ("GET", "/overview/") => redirect("/login", vec![]),
+        ("GET", "/people/u12345/") if signed_in => {
+            page("<h1>Profile</h1><main id=\"profile\">A person.</main>")
+        }
+        ("GET", "/people/u12345/") => redirect("/login", vec![]),
         ("GET", "/settings") if signed_in => page(
             "<h1>Settings</h1><main id=\"settings\"><form method=\"post\" action=\"/settings\">\
              <input type=\"password\" name=\"new\"><button type=\"submit\">Change password</button>\

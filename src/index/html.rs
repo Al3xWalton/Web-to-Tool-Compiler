@@ -28,6 +28,18 @@ pub const MAX_CELLS: usize = 30;
 pub const MAX_ITEMS: usize = 10;
 /// Most term and value pairs of definition lists kept per page.
 pub const MAX_DEFINITIONS: usize = 20;
+/// Most address groups (element, attribute, pattern) kept per page.
+pub const MAX_ADDRESSES: usize = 40;
+/// The `data-*` attributes the crawl follows as page addresses (the same list
+/// as `crawl::LINK_SCRIPT`).
+const ADDRESS_ATTRS: [&str; 6] = [
+    "data-page-url",
+    "data-href",
+    "data-url",
+    "data-link",
+    "data-target-url",
+    "data-src-url",
+];
 /// The longest text kept as a label, in characters.
 const MAX_LABEL: usize = 24;
 
@@ -116,6 +128,18 @@ pub struct Definition {
     pub value: String,
 }
 
+/// Where a page address sits: which element and attribute hold links of one
+/// pattern. Never the attribute's value or the element's text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Address {
+    /// `tag[attribute]`, such as `a[href]` or `button[data-page-url]`.
+    pub selector: String,
+    /// The pattern of the same-origin address, such as `/section/{token}/`.
+    pub pattern: String,
+    /// How many elements held it (the most on one visit).
+    pub count: u64,
+}
+
 /// What a page looks like, with no values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PageShape {
@@ -131,6 +155,12 @@ pub struct PageShape {
     /// The `h3` headings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub h3: Vec<String>,
+    /// Which elements hold same-origin page addresses, at most 40 groups.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<Address>,
+    /// Address groups past the cap.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub addresses_more: u64,
     /// The tables, at most 10.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableShape>,
@@ -174,6 +204,31 @@ impl PageShape {
                 .map(|h| label_or_type(&text_of(&h)))
                 .collect();
         }
+
+        let mut groups: std::collections::BTreeMap<(String, String), u64> =
+            std::collections::BTreeMap::new();
+        for e in &all {
+            let t = tag(e);
+            let attrs = std::iter::once("href")
+                .filter(|_| t == "a")
+                .chain(ADDRESS_ATTRS.iter().copied());
+            for attr in attrs {
+                let Some(value) = e.attr(attr) else { continue };
+                if let Some(pattern) = ctx.same_origin_pattern(value) {
+                    *groups.entry((format!("{t}[{attr}]"), pattern)).or_default() += 1;
+                }
+            }
+        }
+        shape.addresses_more = groups.len().saturating_sub(MAX_ADDRESSES) as u64;
+        shape.addresses = groups
+            .into_iter()
+            .take(MAX_ADDRESSES)
+            .map(|((selector, pattern), count)| Address {
+                selector,
+                pattern,
+                count,
+            })
+            .collect();
 
         let tables: Vec<ElementRef<'_>> = named("table").collect();
         shape.tables_more = tables.len().saturating_sub(MAX_TABLES) as u64;
@@ -229,6 +284,25 @@ impl PageShape {
         merge_texts(&mut self.h2, &other.h2, MAX_HEADINGS);
         merge_texts(&mut self.h3, &other.h3, MAX_HEADINGS);
 
+        for a in &other.addresses {
+            match self
+                .addresses
+                .iter_mut()
+                .find(|m| m.selector == a.selector && m.pattern == a.pattern)
+            {
+                Some(mine) => mine.count = mine.count.max(a.count),
+                None => self.addresses.push(a.clone()),
+            }
+        }
+        self.addresses
+            .sort_by(|a, b| (&a.selector, &a.pattern).cmp(&(&b.selector, &b.pattern)));
+        self.addresses_more = self.addresses_more.max(other.addresses_more);
+        if self.addresses.len() > MAX_ADDRESSES {
+            self.addresses_more = self
+                .addresses_more
+                .max((self.addresses.len() - MAX_ADDRESSES) as u64);
+            self.addresses.truncate(MAX_ADDRESSES);
+        }
         for t in &other.tables {
             match self.tables.iter_mut().find(|s| s.selector == t.selector) {
                 Some(mine) => mine.merge(t),
@@ -531,6 +605,16 @@ impl Links {
     /// own origin, only the host rule (see `other_origin`) elsewhere. `None` for an
     /// empty or fragment-only href, or another scheme.
     fn pattern(&self, href: &str) -> Option<String> {
+        self.resolve(href).map(|(_, p)| p)
+    }
+
+    /// The pattern of a link only if it stays on the page's own origin.
+    fn same_origin_pattern(&self, href: &str) -> Option<String> {
+        self.resolve(href).and_then(|(same, p)| same.then_some(p))
+    }
+
+    /// The pattern of a link, and whether it is on the page's own origin.
+    fn resolve(&self, href: &str) -> Option<(bool, String)> {
         let href = href.trim();
         if href.is_empty() || href.starts_with('#') || self.origin.is_empty() {
             return None;
@@ -574,14 +658,14 @@ impl Links {
         };
         let parsed = pattern::parse(&full)?;
         if parsed.origin != self.origin {
-            return Some(other_origin(&parsed.origin));
+            return Some((false, other_origin(&parsed.origin)));
         }
         let mut s = parsed.path.clone();
         for (i, (k, _)) in parsed.query.iter().enumerate() {
             s.push(if i == 0 { '?' } else { '&' });
             s.push_str(k);
         }
-        Some(s)
+        Some((true, s))
     }
 
     /// The pattern of the first link inside `e`, if any.
@@ -723,6 +807,20 @@ pub(super) fn markdown(shape: &PageShape) -> String {
         if !list.is_empty() {
             md.push_str(&format!("- {name}: {}\n", c(&list.join(", "))));
         }
+    }
+    for a in &shape.addresses {
+        md.push_str(&format!(
+            "- addresses: `{}` \u{2192} `{}` ({})\n",
+            c(&a.selector),
+            c(&a.pattern),
+            a.count
+        ));
+    }
+    if shape.addresses_more > 0 {
+        md.push_str(&format!(
+            "- {} more address groups not listed\n",
+            shape.addresses_more
+        ));
     }
     for t in &shape.tables {
         md.push_str(&format!("- table `{}`", c(&t.selector)));
@@ -1081,6 +1179,79 @@ mod tests {
         let out = format!("{}{}", serde_json::to_string(&s).unwrap(), markdown(&s));
         assert!(!out.contains("zq-secret"), "{out}");
         assert!(!out.contains("Lovelace"), "{out}");
+    }
+
+    #[test]
+    fn addresses_group_by_element_attribute_and_pattern() {
+        let s = shape(
+            r##"<a href="/notes/1">Ada Lovelace Example Person</a><a href="/notes/2">x</a>
+            <a href="https://other.example.org/x">off</a><a href="#top">top</a>
+            <button data-page-url="/section/abc123def/">Open</button>
+            <div data-href="/settings">s</div><span data-other="/nope">n</span>"##,
+        );
+        let got: Vec<(String, String, u64)> = s
+            .addresses
+            .iter()
+            .map(|a| (a.selector.clone(), a.pattern.clone(), a.count))
+            .collect();
+        assert!(
+            got.contains(&("a[href]".into(), "/notes/{id}".into(), 2)),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(sel, pat, n)| sel == "button[data-page-url]"
+                    && pat.starts_with("/section/{")
+                    && *n == 1)
+        );
+        assert!(got.contains(&("div[data-href]".into(), "/settings".into(), 1)));
+        assert_eq!(
+            got.len(),
+            3,
+            "off-origin, fragment and other attrs: {got:?}"
+        );
+        let md = markdown(&s);
+        assert!(
+            md.starts_with("- addresses: `a[href]` \u{2192} `/notes/{id}` (2)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn addresses_never_hold_a_value_or_text() {
+        let s = shape(
+            r#"<button data-page-url="/people/zq-secret-cell-123/">Ada Lovelace Example Person</button>
+            <a href="/u/zq-secret-cell-123?q=zq-secret-cell-123">Ada Lovelace Example Person</a>"#,
+        );
+        assert!(!s.addresses.is_empty());
+        let out = format!("{}{}", serde_json::to_string(&s).unwrap(), markdown(&s));
+        assert!(!out.contains("zq-secret"), "{out}");
+        assert!(!out.contains("Lovelace"), "{out}");
+    }
+
+    #[test]
+    fn addresses_are_capped_with_an_overflow_count_and_merge_by_group() {
+        let mut body = String::new();
+        for i in 0..(MAX_ADDRESSES + 5) {
+            body.push_str(&format!(
+                "<a href=\"/notes{}\">x</a>",
+                "/notes".repeat(i + 1)
+            ));
+        }
+        let mut a = shape(&body);
+        assert_eq!(a.addresses.len(), MAX_ADDRESSES);
+        assert_eq!(a.addresses_more, 5);
+
+        let mut one = shape(r#"<a href="/notes/1">a</a>"#);
+        one.merge(&shape(
+            r#"<a href="/notes/1">a</a><a href="/notes/2">b</a><b data-url="/z">z</b>"#,
+        ));
+        assert_eq!(one.addresses.len(), 2);
+        let link = one.addresses.iter().find(|x| x.selector == "a[href]");
+        assert_eq!(link.map(|x| x.count), Some(2));
+        a.merge(&shape(r#"<a href="/brand-new/x">a</a>"#));
+        assert_eq!(a.addresses.len(), MAX_ADDRESSES);
+        assert!(a.addresses_more >= 5);
     }
 
     #[test]

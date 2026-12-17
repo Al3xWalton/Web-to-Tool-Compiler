@@ -15,7 +15,7 @@ You use w2t's own indexer, `w2t-index`. It opens a visible Chrome and the user s
 
 ## 1. Run the indexer
 
-From w2t's `Codebase/`. The indexer runs for minutes (it finishes by itself, or at `--minutes`, default 30, up to 240), so let it finish: run it in the foreground with a long timeout, or in the background and wait for its exit.
+From w2t's `Codebase/`. The indexer runs for minutes (it finishes by itself, or at `--minutes`, default 30, up to 240; it gives up if no sign-in is seen within `--sign-in-minutes`, default 10), so let it finish: run it in the foreground with a long timeout, or in the background and wait for its exit.
 
 ```
 cargo run -q --release --bin w2t-index -- <app URL> --out <tool>/evidence/ [--origin <other API origin>]... [--sign-in-path <path>]... [--minutes <N>] [--max-pages <N>] [--no-crawl]

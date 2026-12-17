@@ -72,13 +72,14 @@ const NAME_KEYS: [&str; 9] = [
 ];
 
 /// What the index promises, written into both outputs.
-pub const LIMITS: [&str; 10] = [
+pub const LIMITS: [&str; 11] = [
     "Values are never recorded: only URL patterns and JSON layouts.",
     "Request header names are recorded, never their values.",
     "Only what was visited: an endpoint that was not requested is not listed.",
     "Opening a page counts as viewing it: the app may mark items read or log the visit in its activity records.",
     "Exploration follows links and data-* page addresses only; anything reachable only through a script or a form is missed, and the agent reports it.",
     "HTML pages are described by structure and short plain labels only; other text is recorded as a type.",
+    "Page layouts list which element and attribute hold each page address (its pattern, never the value).",
     "Requests to origins other than the app's are counted, nothing more.",
     "Words in URL paths and JSON field names are kept when they look like API vocabulary; a username or slug in a path may still show.",
     "Query values are kept only as short lowercase words, never for keys that can carry text or a secret.",
@@ -340,9 +341,7 @@ impl IndexBuilder {
     }
 
     fn is_sign_in(&self, parsed: &pattern::Parsed) -> bool {
-        self.sign_in_paths
-            .iter()
-            .any(|p| parsed.path_starts_with(p))
+        parsed.is_sign_in(&self.sign_in_paths)
     }
 
     /// Counts a request to an origin that is not the app's. The origin is

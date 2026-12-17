@@ -31,6 +31,8 @@ use crate::signin::{EXIT_GRACE, chrome_builder};
 const PROFILE_PARENT: &str = "w2t-index";
 /// The default time limit.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The default wait for the sign-in.
+pub const DEFAULT_SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// How an indexing run goes.
 #[derive(Debug, Clone)]
@@ -41,10 +43,14 @@ pub struct Options {
     pub out_dir: PathBuf,
     /// More origins that belong to the app.
     pub origins: Vec<String>,
-    /// Path prefixes of sign-in pages (default `/login`).
+    /// Path prefixes of sign-in pages (default `/login`), on top of the
+    /// segment rule in `pattern::is_sign_in_path`.
     pub sign_in_paths: Vec<String>,
     /// How long to record before stopping on its own.
     pub timeout: Duration,
+    /// How long to wait for the sign-in before giving up (default ten
+    /// minutes; at most `timeout`).
+    pub sign_in_wait: Duration,
     /// Explore by following links once the user has signed in (default). Off
     /// (`--no-crawl`): the user browses and closes the window.
     pub crawl: bool,
@@ -58,7 +64,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// Options with the defaults: `/login`, thirty minutes, exploring up to
+    /// Options with the defaults: `/login` (plus the usual sign-in words), thirty minutes (ten to sign in), exploring up to
     /// 150 pages, a visible Chrome.
     pub fn new(start_url: impl Into<String>, out_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -67,6 +73,7 @@ impl Options {
             origins: Vec::new(),
             sign_in_paths: vec!["/login".to_owned()],
             timeout: DEFAULT_TIMEOUT,
+            sign_in_wait: DEFAULT_SIGN_IN_WAIT,
             crawl: true,
             keep_open: false,
             max_pages: crawl::DEFAULT_MAX_PAGES,
@@ -218,11 +225,14 @@ where
                 origins: recorder.origins(),
                 sign_in_paths: options.sign_in_paths.clone(),
                 max_pages: options.max_pages,
+                wait: options.sign_in_wait,
             };
             let exploring = async {
                 if options.crawl {
                     let end = crawl::run(&page, &config, &explored, &progress).await;
-                    if options.keep_open && end != crawl::CrawlEnd::SessionEnded {
+                    if end == crawl::CrawlEnd::NoSignIn {
+                        let _ = finished.send(());
+                    } else if options.keep_open && end != crawl::CrawlEnd::SessionEnded {
                         progress(
                             "Finished exploring. Click anything else you want included \
                              (things behind buttons), then close the window.",

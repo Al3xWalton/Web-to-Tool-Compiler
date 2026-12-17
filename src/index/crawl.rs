@@ -260,6 +260,8 @@ pub struct Config {
     pub sign_in_paths: Vec<String>,
     /// The most pages to visit (1 to [`MAX_PAGES_CAP`]).
     pub max_pages: usize,
+    /// How long to wait for the sign-in before giving up.
+    pub wait: Duration,
 }
 
 /// The sign-in rule: the start tab is on an app origin, outside every sign-in
@@ -306,8 +308,7 @@ impl Frontier {
 
     /// Whether a URL's path starts with a sign-in path.
     pub fn is_sign_in(&self, url: &str) -> bool {
-        pattern::parse(url)
-            .is_some_and(|p| self.sign_in_paths.iter().any(|s| p.path_starts_with(s)))
+        pattern::parse(url).is_some_and(|p| p.is_sign_in(&self.sign_in_paths))
     }
 
     /// The path pattern of a URL, without its query: `origin/path`.
@@ -347,12 +348,7 @@ impl Frontier {
         if !self.seen.insert(link.to_owned()) {
             return;
         }
-        if self
-            .sign_in_paths
-            .iter()
-            .any(|s| parsed.path_starts_with(s))
-            || unsafe_link(link)
-        {
+        if parsed.is_sign_in(&self.sign_in_paths) || unsafe_link(link) {
             self.skipped_unsafe += 1;
             return;
         }
@@ -456,12 +452,26 @@ async fn page_links(page: &Page) -> Option<Vec<String>> {
 }
 
 /// Waits until the start tab has held the sign-in rule for a few seconds on
-/// one URL, and returns that URL. Never returns if it does not; the flow stops
-/// it when the window closes or time runs out.
-async fn wait_for_sign_in(page: &Page, frontier: &Frontier) -> String {
+/// one URL, and returns that URL. `None` once `wait` has passed without it.
+async fn wait_for_sign_in(
+    page: &Page,
+    frontier: &Frontier,
+    wait: Duration,
+    progress: &impl Fn(&str),
+) -> Option<String> {
     let mut steady: Option<(String, Instant)> = None;
+    let began = Instant::now();
+    let mut minutes_told = 0u64;
     loop {
         tokio::time::sleep(SIGN_IN_POLL).await;
+        if began.elapsed() >= wait {
+            return None;
+        }
+        let gone = began.elapsed().as_secs() / 60;
+        if gone > minutes_told {
+            minutes_told = gone;
+            progress(&waiting_line(wait, began.elapsed()));
+        }
         let Some(url) = current_url(page).await else {
             steady = None;
             continue;
@@ -487,7 +497,7 @@ async fn wait_for_sign_in(page: &Page, frontier: &Frontier) -> String {
         match &steady {
             Some((seen_url, since)) if *seen_url == url => {
                 if since.elapsed() >= SIGN_IN_STEADY {
-                    return url;
+                    return Some(url);
                 }
             }
             _ => steady = Some((url, Instant::now())),
@@ -495,13 +505,18 @@ async fn wait_for_sign_in(page: &Page, frontier: &Frontier) -> String {
     }
 }
 
+/// The once-a-minute wait line: a count of minutes, never a URL.
+fn waiting_line(wait: Duration, elapsed: Duration) -> String {
+    let left = wait.saturating_sub(elapsed).as_secs().div_ceil(60);
+    format!("Waiting for sign-in ({left} min left).")
+}
+
 fn counts_line(pages: usize, kinds: usize) -> String {
     format!("Explored {pages} pages ({kinds} kinds)")
 }
 
-/// Waits for the sign-in, then explores by following links in `page`. Updates
-/// `shared` as it goes and returns why it stopped. Does not return while the
-/// sign-in has not been seen.
+/// Waits for the sign-in (up to `config.wait`), then explores by following
+/// links in `page`. Updates `shared` as it goes and returns why it stopped.
 pub async fn run(
     page: &Page,
     config: &Config,
@@ -509,7 +524,13 @@ pub async fn run(
     progress: &impl Fn(&str),
 ) -> CrawlEnd {
     let mut frontier = Frontier::new(&config.origins, config.sign_in_paths.clone());
-    let start = wait_for_sign_in(page, &frontier).await;
+    let Some(start) = wait_for_sign_in(page, &frontier, config.wait, progress).await else {
+        progress("No signed-in page was seen in time, so nothing was explored.");
+        let mut state = lock(shared);
+        state.crawl.stopped_because = CrawlEnd::NoSignIn;
+        state.ended = true;
+        return CrawlEnd::NoSignIn;
+    };
     progress("Signed in. Exploring the app; leave the window alone until it says it has finished.");
     lock(shared).started = true;
 
@@ -730,12 +751,27 @@ mod tests {
     }
 
     #[test]
+    fn waiting_line_counts_minutes_only() {
+        let wait = Duration::from_secs(600);
+        assert_eq!(
+            waiting_line(wait, Duration::from_secs(60)),
+            "Waiting for sign-in (9 min left)."
+        );
+        assert_eq!(
+            waiting_line(wait, Duration::from_secs(590)),
+            "Waiting for sign-in (1 min left)."
+        );
+    }
+
+    #[test]
     fn sign_in_paths_are_skipped() {
         let mut f = frontier();
         f.offer(&format!("{BASE}/login"));
         f.offer(&format!("{BASE}/Login/sso?next=1"));
-        assert!(drain(&mut f).is_empty());
-        assert_eq!(f.skipped_unsafe, 2);
+        f.offer(&format!("{BASE}/x_auth/start"));
+        f.offer(&format!("{BASE}/author/1"));
+        assert_eq!(drain(&mut f), vec![format!("{BASE}/author/1")]);
+        assert_eq!(f.skipped_unsafe, 3);
     }
 
     #[test]

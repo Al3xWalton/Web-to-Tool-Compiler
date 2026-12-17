@@ -65,6 +65,40 @@ impl Parsed {
             .to_ascii_lowercase()
             .starts_with(&prefix.to_ascii_lowercase())
     }
+
+    /// Whether the original path is a sign-in path: see [`is_sign_in_path`].
+    pub fn is_sign_in(&self, extra: &[String]) -> bool {
+        is_sign_in_path(&self.raw_path.0, extra)
+    }
+}
+
+/// Segments that mark a sign-in path when they match whole (lowercased).
+const SIGN_IN_SEGMENTS: [&str; 13] = [
+    "login", "logon", "signin", "sign-in", "sso", "saml", "saml2", "oidc", "oauth", "oauth2",
+    "auth", "cas", "accounts",
+];
+/// Endings that mark a sign-in path segment, such as `acme_auth`.
+const SIGN_IN_SUFFIXES: [&str; 4] = ["_auth", "-auth", "_login", "-login"];
+
+/// Whether a URL path is a sign-in path. True when it starts with any of the
+/// `extra` prefixes (the `--sign-in-path` values, ignoring case), when any of
+/// its segments, lowercased, is one of `login`, `logon`, `signin`, `sign-in`,
+/// `sso`, `saml`, `saml2`, `oidc`, `oauth`, `oauth2`, `auth`, `cas` or
+/// `accounts`, or when a segment ends with `_auth`, `-auth`, `_login` or
+/// `-login`. So `/x_auth/login` and `/accounts/` are, `/author/` and
+/// `/notes/` are not. One rule decides "signed in", "never crawl here" and
+/// "session ended".
+pub fn is_sign_in_path(path: &str, extra: &[String]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if extra
+        .iter()
+        .any(|p| lower.starts_with(&p.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    lower.split('/').any(|seg| {
+        SIGN_IN_SEGMENTS.contains(&seg) || SIGN_IN_SUFFIXES.iter().any(|s| seg.ends_with(s))
+    })
 }
 
 /// Parse and reduce a URL. `None` if it is not a plain http(s) URL.
@@ -273,6 +307,38 @@ mod tests {
 
     fn p(url: &str) -> Parsed {
         parse(url).expect("url should parse")
+    }
+
+    #[test]
+    fn sign_in_paths_by_segment_and_suffix() {
+        for yes in [
+            "/login",
+            "/x_auth/login",
+            "/accounts/",
+            "/a/SAML2/redirect",
+            "/foo-login",
+            "/my_login/x",
+            "/oauth2/authorize",
+            "/Sign-In",
+            "/cas",
+        ] {
+            assert!(is_sign_in_path(yes, &[]), "{yes}");
+        }
+        for no in [
+            "/author/",
+            "/notes/",
+            "/",
+            "/loginfo",
+            "/accounts-list",
+            "/authors",
+        ] {
+            assert!(!is_sign_in_path(no, &[]), "{no}");
+        }
+        let extra = vec!["/enter".to_owned()];
+        assert!(is_sign_in_path("/Enter/now", &extra));
+        assert!(!is_sign_in_path("/entered", &[]));
+        assert!(p("https://a.example.com/x_auth/login?n=1").is_sign_in(&[]));
+        assert!(!p("https://a.example.com/notes").is_sign_in(&[]));
     }
 
     #[test]
