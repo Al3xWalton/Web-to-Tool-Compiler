@@ -25,7 +25,7 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 pub const COOKIE_NAME: &str = "demo_sid";
 
 /// The MCP tools the server offers, all read-only. `mcp install` lists them.
-pub const READ_TOOLS: [&str; 4] = ["notes", "note", "auth_status", "usage"];
+pub const READ_TOOLS: [&str; 5] = ["notes", "note", "auth_status", "update", "usage"];
 
 /// The build. This crate has no `build.rs`, so the commit is empty and
 /// `--version` shows only the version; a real tool's `build.rs` calls

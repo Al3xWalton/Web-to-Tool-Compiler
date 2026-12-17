@@ -7,6 +7,7 @@
 - `auth_status`: who is signed in. Call it first in a long job.
 - `notes`: every note, as `notes` with an `id`, a `title` and a `body` each.
 - `note` (`id`): one note by its `id` (from `notes`).
+- `update`: whether a newer demo exists (`status.up_to_date`, `status.behind_by`, `status.changes`, `status.steps` to update, or a `reason` if it could not be checked). It only checks (a `git fetch` in the tool's own source clone); it never installs. When the user asks to update, tell them to run `demo update --apply` in a terminal, then reconnect this server.
 - `usage`: returns this guide.
 
 ## Untrusted text

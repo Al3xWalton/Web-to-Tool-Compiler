@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use w2t_kit::error::Error;
 use w2t_kit::mcp::{self, check_start, failure, success, untrusted};
 use w2t_kit::session::SessionStore;
+use w2t_kit::update::check_build;
 
 use api::{Client, DemoSession, GUIDE, Note, Notes, TOOL};
 
@@ -70,6 +71,36 @@ impl DemoServer {
     )]
     async fn usage(&self) -> CallToolResult {
         mcp::usage(GUIDE)
+    }
+
+    /// Whether a newer build exists.
+    #[tool(
+        description = "Check whether a newer demo build exists (the installed build against origin/main, with the list of changes) and return the steps to update it. It only checks, with a fetch in the tool's own source clone; it never installs. Call when the user asks to update, or a tool seems missing.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn update(&self) -> CallToolResult {
+        // The check runs git, so it stays off the async threads. A check that
+        // cannot complete still succeeds, with the reason in `status`.
+        let checked =
+            tokio::task::spawn_blocking(|| check_build(&api::BUILD, api::UPDATE_STEPS)).await;
+        match checked {
+            Ok(status) => success(&json!({
+                "installed": api::BUILD.version_line(),
+                "status": status,
+            })),
+            Err(e) => failure(
+                TOOL,
+                &Error::Update {
+                    reason: format!("The update check stopped: {e}"),
+                    next: "Tell the user; they can run the tool's update command in a terminal."
+                        .into(),
+                },
+            ),
+        }
     }
 
     /// Every note.

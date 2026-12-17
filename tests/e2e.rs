@@ -358,6 +358,30 @@ async fn auth_status_and_usage_answer_without_the_app() -> TestResult {
     server.finish().await
 }
 
+#[tokio::test]
+async fn update_only_checks_and_says_why_when_it_cannot() -> TestResult {
+    let world = World::signed_in("update")?;
+    let server = world.connect().await?;
+    let result = server.call("update", json!({})).await?;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let data = structured(&result);
+    assert_eq!(
+        data["installed"],
+        json!(env!("CARGO_PKG_VERSION")),
+        "{data}"
+    );
+    // The example has no git stamp, so the check cannot compare and says why.
+    assert_eq!(data["status"]["up_to_date"], Value::Null, "{data}");
+    assert!(data["status"]["reason"].is_string(), "{data}");
+    assert!(
+        data["status"]["steps"]
+            .as_str()
+            .is_some_and(|s| s.contains("demo update --apply")),
+        "{data}"
+    );
+    server.finish().await
+}
+
 #[test]
 fn with_no_session_the_server_exits_before_the_handshake() -> TestResult {
     let world = World::signed_out("nosession")?;
@@ -452,6 +476,20 @@ fn cli_mcp_install_for_codex_approves_the_read_tools() -> TestResult {
         stdout.contains("demo-mcp"),
         "it names the sibling binary: {stdout}"
     );
+    Ok(())
+}
+
+#[test]
+fn cli_usage_prints_the_guide() -> TestResult {
+    let world = World::signed_out("cli-usage")?;
+    let plain = world.cli(&["usage"])?;
+    assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
+    assert_eq!(text(&plain.stdout).trim_end(), GUIDE.trim_end());
+
+    let json = world.cli(&["--json", "usage"])?;
+    assert_eq!(json.status.code(), Some(0));
+    let data: Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(data["guide"].as_str(), Some(GUIDE));
     Ok(())
 }
 
